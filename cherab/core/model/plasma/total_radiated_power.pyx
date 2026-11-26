@@ -21,6 +21,7 @@ from raysect.optical cimport Spectrum, Point3D, Vector3D
 from cherab.core cimport Plasma, AtomicData
 from cherab.core.utility.constants cimport RECIP_4_PI
 from cherab.core.atomic.elements import hydrogen, deuterium, tritium
+cimport cython
 
 
 cdef class TotalRadiatedPower(PlasmaModel):
@@ -80,11 +81,53 @@ cdef class TotalRadiatedPower(PlasmaModel):
     def charge(self) -> int:
         return self._charge
 
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
+    cdef double _power_density_at(self, double x, double y, double z, double ne, double te, double nhyd) except? -1e999:
+
+        cdef:
+            double ni, ni_upper, power_density = 0.0
+
+        ni = self._line_rad_dist.density(x, y, z)
+        ni_upper = self._recom_dist.density(x, y, z)
+        if ni <= 0.0 and ni_upper <= 0.0:
+            return 0.0
+
+        if ne != self._cached_ne or te != self._cached_te:
+            self._cached_ne = ne
+            self._cached_te = te
+            if self._has_plt:
+                self._cached_plt_val = self._plt_rate.evaluate(ne, te)
+            if self._has_prb:
+                self._cached_prb_val = self._prb_rate.evaluate(ne, te)
+            if self._has_prc:
+                self._cached_prc_val = self._prc_rate.evaluate(ne, te)
+
+        if self._has_plt and ni > 0.0:
+            power_density += self._cached_plt_val * ne * ni
+
+        if ni_upper > 0.0:
+            if self._has_prb:
+                power_density += self._cached_prb_val * ne * ni_upper
+            if self._has_prc and nhyd > 0.0:
+                power_density += self._cached_prc_val * nhyd * ni_upper
+
+        return power_density
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
     cpdef Spectrum emission(self, Point3D point, Vector3D direction, Spectrum spectrum):
 
         cdef:
             int i
-            double ne, ni, ni_upper, nhyd, te
+            double px = point.x
+            double py = point.y
+            double pz = point.z
+            double ne, nhyd, te
             double power_density, radiance
             Species hyd_species
 
@@ -92,33 +135,22 @@ cdef class TotalRadiatedPower(PlasmaModel):
         if not self._cache_loaded:
             self._populate_cache()
 
-        ne = self._plasma.get_electron_distribution().density(point.x, point.y, point.z)
+        ne = self._electron_distribution.density(px, py, pz)
         if ne <= 0.0:
             return spectrum
 
-        te = self._plasma.get_electron_distribution().effective_temperature(point.x, point.y, point.z)
+        te = self._electron_distribution.effective_temperature(px, py, pz)
         if te <= 0.0:
             return spectrum
 
-        ni = self._line_rad_species.distribution.density(point.x, point.y, point.z)
+        nhyd = 0.0
+        if self._has_prc:
+            for hyd_species in self._hydrogen_species:
+                nhyd += hyd_species.distribution.density(px, py, pz)
 
-        ni_upper = self._recom_species.distribution.density(point.x, point.y, point.z)
-
-        nhyd = 0
-        for hyd_species in self._hydrogen_species:
-            nhyd += hyd_species.distribution.density(point.x, point.y, point.z)
-
-        # add emission to spectrum
-        power_density = 0
-
-        if self._plt_rate and ni > 0:  # excitation
-            power_density += self._plt_rate.evaluate(ne, te) * ne * ni
-
-        if self._prb_rate and ni_upper > 0:  # recombination + bremsstrahlung
-            power_density += self._prb_rate.evaluate(ne, te) * ne * ni_upper
-
-        if self._prc_rate and ni_upper > 0 and nhyd > 0:  # charge exchange
-            power_density += self._prc_rate.evaluate(ne, te) * nhyd * ni_upper
+        power_density = self._power_density_at(px, py, pz, ne, te, nhyd)
+        if power_density <= 0.0:
+            return spectrum
 
         radiance = RECIP_4_PI * power_density / (spectrum.max_wavelength - spectrum.min_wavelength)
 
@@ -139,6 +171,8 @@ cdef class TotalRadiatedPower(PlasmaModel):
         if self._atomic_data is None:
             raise RuntimeError("The emission model is not connected to an atomic data source.")
 
+        self._electron_distribution = self._plasma.get_electron_distribution()
+
         # cache line radiation species and rate
         self._plt_rate = self._atomic_data.line_radiated_power_rate(self._element, self._charge)
         try:
@@ -147,6 +181,7 @@ cdef class TotalRadiatedPower(PlasmaModel):
             raise RuntimeError("The plasma object does not contain the required ion species for calculating"
                                "total line radiaton, (element={}, ionisation={})."
                                "".format(self._element.symbol, self._charge))
+        self._line_rad_dist = self._line_rad_species.distribution
 
         # cache recombination species and radiation rate
         self._prb_rate = self._atomic_data.continuum_radiated_power_rate(self._element, self._charge+1)
@@ -156,6 +191,7 @@ cdef class TotalRadiatedPower(PlasmaModel):
             raise RuntimeError("The plasma object does not contain the required ion species for calculating"
                                "recombination/continuum emission, (element={}, ionisation={})."
                                "".format(self._element.symbol, self._charge+1))
+        self._recom_dist = self._recom_species.distribution
 
         # cache hydrogen species and CX radiation rate
         self._prc_rate = self._atomic_data.cx_radiated_power_rate(self._element, self._charge+1)
@@ -169,15 +205,32 @@ cdef class TotalRadiatedPower(PlasmaModel):
             else:
                 self._hydrogen_species.append(hyd_species)
 
+        self._has_plt = self._plt_rate is not None
+        self._has_prb = self._prb_rate is not None
+        self._has_prc = (self._prc_rate is not None) and (len(self._hydrogen_species) > 0)
+        self._cached_ne = -1.0
+        self._cached_te = -1.0
+        self._cached_plt_val = 0.0
+        self._cached_prb_val = 0.0
+        self._cached_prc_val = 0.0
+
         self._cache_loaded = True
 
     def _change(self):
 
         # clear cache to force regeneration on first use
         self._cache_loaded = False
+        self._electron_distribution = None
         self._line_rad_species = None
         self._recom_species = None
+        self._line_rad_dist = None
+        self._recom_dist = None
         self._hydrogen_species = None
         self._plt_rate = None
         self._prb_rate = None
         self._prc_rate = None
+        self._has_plt = False
+        self._has_prb = False
+        self._has_prc = False
+        self._cached_ne = -1.0
+        self._cached_te = -1.0

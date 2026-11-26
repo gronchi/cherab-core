@@ -17,6 +17,7 @@
 # under the Licence.
 
 from cherab.core.atomic cimport Line, RecombinationPEC
+from cherab.core.distribution cimport DistributionFunction
 from cherab.core.plasma cimport PlasmaModel
 from cherab.core.species cimport Species
 from cherab.core.model.lineshape cimport LineShapeModel
@@ -28,9 +29,11 @@ cdef class RecombinationLine(PlasmaModel):
         Line _line
         double _wavelength
         Species _target_species
+        DistributionFunction _electron_distribution, _target_dist
         RecombinationPEC _rates
         LineShapeModel _lineshape
         object _lineshape_class, _lineshape_args, _lineshape_kwargs
+        double _cached_ne, _cached_te, _cached_pec
 
     # cpdef double radiance_at(self, Point3D point, Vector3D direction)
 

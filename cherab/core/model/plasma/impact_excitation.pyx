@@ -87,26 +87,37 @@ cdef class ExcitationLine(PlasmaModel):
     
     cpdef Spectrum emission(self, Point3D point, Vector3D direction, Spectrum spectrum):
 
-        cdef double ne, ni, te, radiance
+        cdef double px = point.x
+        cdef double py = point.y
+        cdef double pz = point.z
+        cdef double ne, ni, te, pec, radiance
 
         # cache data on first run
         if self._target_species is None:
             self._populate_cache()
 
-        ne = self._plasma.get_electron_distribution().density(point.x, point.y, point.z)
+        ne = self._electron_distribution.density(px, py, pz)
         if ne <= 0.0:
             return spectrum
 
-        te = self._plasma.get_electron_distribution().effective_temperature(point.x, point.y, point.z)
+        te = self._electron_distribution.effective_temperature(px, py, pz)
         if te <= 0.0:
             return spectrum
 
-        ni = self._target_species.distribution.density(point.x, point.y, point.z)
+        ni = self._target_dist.density(px, py, pz)
         if ni <= 0.0:
             return spectrum
 
+        if ne == self._cached_ne and te == self._cached_te:
+            pec = self._cached_pec
+        else:
+            pec = self._rates.evaluate(ne, te)
+            self._cached_ne = ne
+            self._cached_te = te
+            self._cached_pec = pec
+
         # add emission line to spectrum
-        radiance = RECIP_4_PI * self._rates.evaluate(ne, te) * ne * ni
+        radiance = RECIP_4_PI * pec * ne * ni
         return self._lineshape.add_line(radiance, point, direction, spectrum)
 
     cdef int _populate_cache(self) except -1:
@@ -120,15 +131,21 @@ cdef class ExcitationLine(PlasmaModel):
         if self._line is None:
             raise RuntimeError("The emission line has not been set.")
 
+        self._electron_distribution = self._plasma.get_electron_distribution()
+
         # locate target species
         try:
             self._target_species = self._plasma.composition.get(self._line.element, self._line.charge)
         except ValueError:
             raise RuntimeError("The plasma object does not contain the ion species for the specified line "
                                "(element={}, ionisation={}).".format(self._line.element.symbol, self._line.charge))
+        self._target_dist = self._target_species.distribution
 
         # obtain rate function
         self._rates = self._atomic_data.impact_excitation_pec(self._line.element, self._line.charge, self._line.transition)
+        self._cached_ne = -1.0
+        self._cached_te = -1.0
+        self._cached_pec = 0.0
 
         # identify wavelength
         self._wavelength = self._atomic_data.wavelength(self._line.element, self._line.charge, self._line.transition)
@@ -141,6 +158,11 @@ cdef class ExcitationLine(PlasmaModel):
 
         # clear cache to force regeneration on first use
         self._target_species = None
+        self._electron_distribution = None
+        self._target_dist = None
         self._wavelength = 0.0
         self._rates = None
         self._lineshape = None
+        self._cached_ne = -1.0
+        self._cached_te = -1.0
+        self._cached_pec = 0.0
