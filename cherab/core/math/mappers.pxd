@@ -49,7 +49,10 @@ cdef class Swizzle3D(Function3D):
 
 cdef class AxisymmetricMapper(Function3D):
 
-    cdef readonly Function2D function2d
+    cdef:
+        readonly Function2D function2d
+        bint _cache_valid
+        double _cached_x, _cached_y, _cached_r
 
 
 cdef class VectorAxisymmetricMapper(VectorFunction3D):

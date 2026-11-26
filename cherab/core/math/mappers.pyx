@@ -256,12 +256,26 @@ cdef class AxisymmetricMapper(Function3D):
             raise TypeError("Function2D is not callable.")
 
         self.function2d = autowrap_function2d(function2d)
+        self._cache_valid = False
+        self._cached_x = 0.0
+        self._cached_y = 0.0
+        self._cached_r = 0.0
 
     cdef double evaluate(self, double x, double y, double z) except? -1e999:
         """Return the value of function2d when it is y-axis symmetrically
         extended to the 3D space."""
 
-        return self.function2d.evaluate(sqrt(x*x + y*y), z)
+        cdef double r
+        if self._cache_valid and x == self._cached_x and y == self._cached_y:
+            r = self._cached_r
+        else:
+            r = sqrt(x * x + y * y)
+            self._cached_x = x
+            self._cached_y = y
+            self._cached_r = r
+            self._cache_valid = True
+
+        return self.function2d.evaluate(r, z)
 
 
 cdef class VectorAxisymmetricMapper(VectorFunction3D):
