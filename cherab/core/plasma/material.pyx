@@ -16,10 +16,18 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
-from raysect.optical cimport World, Primitive, Ray, Spectrum, SpectralFunction, Point3D, Vector3D, AffineMatrix3D
+from raysect.optical cimport World, Primitive, Ray, Spectrum, SpectralFunction, Point3D, Vector3D, AffineMatrix3D, new_point3d, new_vector3d
 from raysect.optical.material.emitter cimport InhomogeneousVolumeEmitter
 from raysect.optical.material.emitter.inhomogeneous cimport VolumeIntegrator
 from cherab.core.plasma.model cimport PlasmaModel
+from cherab.core.species cimport Species
+from cherab.core.model.plasma.total_radiated_power cimport TotalRadiatedPower
+from cherab.core.model.plasma.impact_excitation cimport ExcitationLine
+from cherab.core.model.plasma.recombination cimport RecombinationLine
+from cherab.core.model.plasma.thermal_cx cimport ThermalCXLine
+from cherab.core.model.plasma.bremsstrahlung cimport Bremsstrahlung
+from cherab.core.utility.constants cimport RECIP_4_PI
+cimport cython
 
 
 cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
@@ -44,17 +52,96 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
             model.atomic_data = atomic_data
 
         self._models = models
+        self._all_total_radiated_power = len(models) > 0 and all(isinstance(m, TotalRadiatedPower) for m in models)
+        self._all_require_ne = len(models) > 0 and all(
+            isinstance(m, (TotalRadiatedPower, ExcitationLine, RecombinationLine, ThermalCXLine, Bremsstrahlung))
+            for m in models
+        )
+        self._point = new_point3d(0.0, 0.0, 0.0)
+        self._direction = new_vector3d(0.0, 0.0, 1.0)
+        self._dir_cache_valid = False
+        self._cached_dir_x = 0.0
+        self._cached_dir_y = 0.0
+        self._cached_dir_z = 0.0
 
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
     cpdef Spectrum emission_function(self, Point3D point, Vector3D direction, Spectrum spectrum,
                                      World world, Ray ray, Primitive primitive,
                                      AffineMatrix3D to_local, AffineMatrix3D to_world):
 
-        cdef PlasmaModel model
+        cdef:
+            PlasmaModel model
+            TotalRadiatedPower trp_model
+            Species hyd_species
+            AffineMatrix3D m = self._local_to_plasma
+            double px, py, pz, dx, dy, dz
+            double ne, te, nhyd, power_density, radiance, dw
+            bint nhyd_evaluated
+            int i, bins
 
         # perform coordinate transform to plasma space if required
-        if self._local_to_plasma:
-            point = point.transform(self._local_to_plasma)
-            direction = direction.transform(self._local_to_plasma)
+        if m is not None:
+            px = m.m[0][0] * point.x + m.m[0][1] * point.y + m.m[0][2] * point.z + m.m[0][3]
+            py = m.m[1][0] * point.x + m.m[1][1] * point.y + m.m[1][2] * point.z + m.m[1][3]
+            pz = m.m[2][0] * point.x + m.m[2][1] * point.y + m.m[2][2] * point.z + m.m[2][3]
+        else:
+            px = point.x
+            py = point.y
+            pz = point.z
+
+        if self._all_total_radiated_power:
+            for trp_model in self._models:
+                if not trp_model._cache_loaded:
+                    trp_model._populate_cache()
+
+            ne = self._plasma.get_electron_distribution().density(px, py, pz)
+            if ne <= 0.0:
+                return spectrum
+
+            te = self._plasma.get_electron_distribution().effective_temperature(px, py, pz)
+            if te <= 0.0:
+                return spectrum
+
+            nhyd = 0.0
+            nhyd_evaluated = False
+            dw = spectrum.max_wavelength - spectrum.min_wavelength
+            bins = spectrum.bins
+
+            for trp_model in self._models:
+                if trp_model._has_prc and not nhyd_evaluated:
+                    for hyd_species in trp_model._hydrogen_species:
+                        nhyd += hyd_species.distribution.density(px, py, pz)
+                    nhyd_evaluated = True
+
+                power_density = trp_model._power_density_at(px, py, pz, ne, te, nhyd)
+                if power_density > 0.0:
+                    radiance = RECIP_4_PI * power_density / dw
+                    for i in range(bins):
+                        spectrum.samples_mv[i] += radiance
+
+            return spectrum
+
+        if m is not None:
+            self._point.x = px
+            self._point.y = py
+            self._point.z = pz
+            point = self._point
+
+            dx = direction.x
+            dy = direction.y
+            dz = direction.z
+            if not self._dir_cache_valid or dx != self._cached_dir_x or dy != self._cached_dir_y or dz != self._cached_dir_z:
+                self._cached_dir_x = dx
+                self._cached_dir_y = dy
+                self._cached_dir_z = dz
+                self._direction.x = m.m[0][0] * dx + m.m[0][1] * dy + m.m[0][2] * dz
+                self._direction.y = m.m[1][0] * dx + m.m[1][1] * dy + m.m[1][2] * dz
+                self._direction.z = m.m[2][0] * dx + m.m[2][1] * dy + m.m[2][2] * dz
+                self._dir_cache_valid = True
+            direction = self._direction
 
         # call each model and accumulate spectrum
         for model in self._models:

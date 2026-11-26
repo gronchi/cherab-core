@@ -30,4 +30,10 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
         AtomicData _atomic_data
         AffineMatrix3D _local_to_plasma
         list _models
+        bint _all_total_radiated_power
+        bint _all_require_ne
+        Point3D _point
+        Vector3D _direction
+        bint _dir_cache_valid
+        double _cached_dir_x, _cached_dir_y, _cached_dir_z
 
