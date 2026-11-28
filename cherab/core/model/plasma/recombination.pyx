@@ -18,10 +18,29 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
+from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from libc.string cimport memset, memcpy
+from libc.stdint cimport uint64_t
 from raysect.optical cimport Spectrum, Point3D, Vector3D
 from cherab.core cimport Plasma, AtomicData
 from cherab.core.model.lineshape cimport doppler_shift, thermal_broadening, GaussianLine
 from cherab.core.utility.constants cimport RECIP_4_PI
+
+
+cdef enum:
+    REC_PEC_CACHE_MASK = 4095
+    REC_PEC_CACHE_ENTRIES = 8192
+
+
+cdef inline uint64_t _hash_ne_te_rec(double ne, double te) noexcept nogil:
+    cdef uint64_t u1 = 0, u2 = 0, h
+    memcpy(&u1, &ne, sizeof(uint64_t))
+    memcpy(&u2, &te, sizeof(uint64_t))
+    h = (u1 * <uint64_t>0x9e3779b97f4a7c15ULL) ^ (u2 * <uint64_t>0xbf58476d1ce4e5b9ULL)
+    h ^= h >> 30
+    h *= <uint64_t>0xbf58476d1ce4e5b9ULL
+    h ^= h >> 27
+    return h
 
 
 cdef class RecombinationLine(PlasmaModel):
@@ -50,6 +69,16 @@ cdef class RecombinationLine(PlasmaModel):
     :ivar Line line: The emission line object.
     :ivar LineShapeModel lineshape: The line shape model.
     """
+
+    def __cinit__(self):
+        self._pec_table = NULL
+        self._last_entry = NULL
+
+    def __dealloc__(self):
+        if self._pec_table != NULL:
+            PyMem_Free(self._pec_table)
+            self._pec_table = NULL
+        self._last_entry = NULL
 
     def __init__(self, Line line, Plasma plasma=None, AtomicData atomic_data=None, object lineshape=None,
                  object lineshape_args=None, object lineshape_kwargs=None):
@@ -91,6 +120,10 @@ cdef class RecombinationLine(PlasmaModel):
         cdef double py = point.y
         cdef double pz = point.z
         cdef double ne, ni, te, pec, radiance
+        cdef _RecombPECCacheEntry *entry
+        cdef _RecombPECCacheEntry *e0
+        cdef _RecombPECCacheEntry *e1
+        cdef uint64_t base
 
         # cache data on first run
         if self._target_species is None:
@@ -108,13 +141,33 @@ cdef class RecombinationLine(PlasmaModel):
         if ni <= 0.0:
             return spectrum
 
-        if ne == self._cached_ne and te == self._cached_te:
-            pec = self._cached_pec
+        entry = self._last_entry
+        if entry != NULL and entry.valid != 0 and entry.ne == ne and entry.te == te:
+            pec = entry.pec
         else:
-            pec = self._rates.evaluate(ne, te)
-            self._cached_ne = ne
-            self._cached_te = te
-            self._cached_pec = pec
+            base = (_hash_ne_te_rec(ne, te) & REC_PEC_CACHE_MASK) << 1
+            e0 = &self._pec_table[base]
+            e1 = &self._pec_table[base + 1]
+            if e0.valid != 0 and e0.ne == ne and e0.te == te:
+                pec = e0.pec
+                self._last_entry = e0
+            elif e1.valid != 0 and e1.ne == ne and e1.te == te:
+                pec = e1.pec
+                self._last_entry = e1
+            else:
+                pec = self._rates.evaluate(ne, te)
+                if e0.valid == 0:
+                    entry = e0
+                elif e1.valid == 0:
+                    entry = e1
+                else:
+                    e1[0] = e0[0]
+                    entry = e0
+                entry.ne = ne
+                entry.te = te
+                entry.pec = pec
+                entry.valid = 1
+                self._last_entry = entry
 
         # add emission line to spectrum
         radiance = RECIP_4_PI * pec * ne * ni
@@ -146,9 +199,12 @@ cdef class RecombinationLine(PlasmaModel):
 
         # obtain rate function
         self._rates = self._atomic_data.recombination_pec(self._line.element, self._line.charge, self._line.transition)
-        self._cached_ne = -1.0
-        self._cached_te = -1.0
-        self._cached_pec = 0.0
+        if self._pec_table == NULL:
+            self._pec_table = <_RecombPECCacheEntry *> PyMem_Malloc(sizeof(_RecombPECCacheEntry) * REC_PEC_CACHE_ENTRIES)
+            if self._pec_table == NULL:
+                raise MemoryError()
+        memset(self._pec_table, 0, sizeof(_RecombPECCacheEntry) * REC_PEC_CACHE_ENTRIES)
+        self._last_entry = NULL
 
         # identify wavelength
         self._wavelength = self._atomic_data.wavelength(self._line.element, self._line.charge, self._line.transition)
@@ -166,6 +222,6 @@ cdef class RecombinationLine(PlasmaModel):
         self._wavelength = 0.0
         self._rates = None
         self._lineshape = None
-        self._cached_ne = -1.0
-        self._cached_te = -1.0
-        self._cached_pec = 0.0
+        self._last_entry = NULL
+        if self._pec_table != NULL:
+            memset(self._pec_table, 0, sizeof(_RecombPECCacheEntry) * REC_PEC_CACHE_ENTRIES)

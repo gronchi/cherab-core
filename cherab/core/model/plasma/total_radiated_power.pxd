@@ -20,8 +20,18 @@
 from cherab.core.atomic.elements cimport Element
 from cherab.core.atomic.rates cimport LineRadiationPower, ContinuumPower, CXRadiationPower
 from cherab.core.distribution cimport DistributionFunction
+from cherab.core.math cimport Function2D, Function3D
 from cherab.core.plasma cimport PlasmaModel
 from cherab.core.species cimport Species
+
+
+cdef struct _TRPRateCacheEntry:
+    double ne
+    double te
+    double plt_val
+    double prb_val
+    double prc_val
+    unsigned char flags
 
 
 cdef class TotalRadiatedPower(PlasmaModel):
@@ -32,13 +42,17 @@ cdef class TotalRadiatedPower(PlasmaModel):
         int _charge
         Species _line_rad_species, _recom_species
         DistributionFunction _electron_distribution, _line_rad_dist, _recom_dist
+        Function3D _line_rad_density_func, _recom_density_func
+        Function2D _line_rad_f2d, _recom_f2d
         list _hydrogen_species
+        list _hydrogen_f2ds
         LineRadiationPower _plt_rate
         ContinuumPower _prb_rate
         CXRadiationPower _prc_rate
-        double _cached_ne, _cached_te
-        double _cached_plt_val, _cached_prb_val, _cached_prc_val
-        bint _has_plt, _has_prb, _has_prc
+        _TRPRateCacheEntry *_rate_table
+        _TRPRateCacheEntry *_last_entry
 
     cdef int _populate_cache(self) except -1
-    cdef double _power_density_at(self, double x, double y, double z, double ne, double te, double nhyd) except? -1e999
+    cdef double _power_density_at(self, double x, double y, double z, double ne, double te, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999
+    cdef double _power_density_with_densities(self, double x, double y, double z, double ne, double te, double ni, double ni_upper, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999
+    cdef double _power_density_with_densities_rz(self, double r, double z, double ne, double te, double ni, double ni_upper, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999

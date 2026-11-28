@@ -23,6 +23,13 @@ from cherab.core.species cimport Species
 from cherab.core.model.lineshape cimport LineShapeModel
 
 
+cdef struct _RecombPECCacheEntry:
+    double ne
+    double te
+    double pec
+    unsigned char valid
+
+
 cdef class RecombinationLine(PlasmaModel):
 
     cdef:
@@ -33,7 +40,8 @@ cdef class RecombinationLine(PlasmaModel):
         RecombinationPEC _rates
         LineShapeModel _lineshape
         object _lineshape_class, _lineshape_args, _lineshape_kwargs
-        double _cached_ne, _cached_te, _cached_pec
+        _RecombPECCacheEntry *_pec_table
+        _RecombPECCacheEntry *_last_entry
 
     # cpdef double radiance_at(self, Point3D point, Vector3D direction)
 

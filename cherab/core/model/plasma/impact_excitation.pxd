@@ -23,6 +23,13 @@ from cherab.core.species cimport Species
 from cherab.core.model.lineshape cimport LineShapeModel
 
 
+cdef struct _ExcitationPECCacheEntry:
+    double ne
+    double te
+    double pec
+    unsigned char valid
+
+
 cdef class ExcitationLine(PlasmaModel):
 
     cdef:
@@ -33,6 +40,7 @@ cdef class ExcitationLine(PlasmaModel):
         ImpactExcitationPEC _rates
         LineShapeModel _lineshape
         object _lineshape_class, _lineshape_args, _lineshape_kwargs
-        double _cached_ne, _cached_te, _cached_pec
+        _ExcitationPECCacheEntry *_pec_table
+        _ExcitationPECCacheEntry *_last_entry
 
     cdef int _populate_cache(self) except -1

@@ -17,11 +17,36 @@
 # under the Licence.
 
 
+from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from libc.string cimport memset, memcpy
+from libc.stdint cimport uint64_t
 from raysect.optical cimport Spectrum, Point3D, Vector3D
 from cherab.core cimport Plasma, AtomicData
+from cherab.core.distribution cimport Maxwellian
+from cherab.core.math.mappers cimport AxisymmetricMapper
 from cherab.core.utility.constants cimport RECIP_4_PI
 from cherab.core.atomic.elements import hydrogen, deuterium, tritium
 cimport cython
+
+
+cdef enum:
+    TRP_CACHE_SETS = 4096
+    TRP_CACHE_MASK = 4095
+    TRP_CACHE_ENTRIES = 8192
+    TRP_FLAG_PLT = 1
+    TRP_FLAG_PRB = 2
+    TRP_FLAG_PRC = 4
+
+
+cdef inline uint64_t _hash_ne_te(double ne, double te) noexcept nogil:
+    cdef uint64_t u1 = 0, u2 = 0, h
+    memcpy(&u1, &ne, sizeof(uint64_t))
+    memcpy(&u2, &te, sizeof(uint64_t))
+    h = (u1 * <uint64_t>0x9e3779b97f4a7c15ULL) ^ (u2 * <uint64_t>0xbf58476d1ce4e5b9ULL)
+    h ^= h >> 30
+    h *= <uint64_t>0xbf58476d1ce4e5b9ULL
+    h ^= h >> 27
+    return h
 
 
 cdef class TotalRadiatedPower(PlasmaModel):
@@ -59,6 +84,16 @@ cdef class TotalRadiatedPower(PlasmaModel):
     :ivar int charge: See parameter 'charge'.
     """
 
+    def __cinit__(self):
+        self._rate_table = NULL
+        self._last_entry = NULL
+
+    def __dealloc__(self):
+        if self._rate_table != NULL:
+            PyMem_Free(self._rate_table)
+            self._rate_table = NULL
+        self._last_entry = NULL
+
     def __init__(self, Element element, int charge, Plasma plasma=None, AtomicData atomic_data=None):
 
         if not 0 <= charge < element.atomic_number:
@@ -85,36 +120,173 @@ cdef class TotalRadiatedPower(PlasmaModel):
     @cython.wraparound(False)
     @cython.initializedcheck(False)
     @cython.cdivision(True)
-    cdef double _power_density_at(self, double x, double y, double z, double ne, double te, double nhyd) except? -1e999:
+    cdef double _power_density_with_densities(self, double x, double y, double z, double ne, double te, double ni, double ni_upper, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999:
 
         cdef:
-            double ni, ni_upper, power_density = 0.0
+            double nhyd, rate_val, power_density = 0.0
+            Species hyd_species
+            _TRPRateCacheEntry *entry
+            _TRPRateCacheEntry *e0
+            _TRPRateCacheEntry *e1
+            uint64_t base
 
-        ni = self._line_rad_dist.density(x, y, z)
-        ni_upper = self._recom_dist.density(x, y, z)
         if ni <= 0.0 and ni_upper <= 0.0:
             return 0.0
 
-        if ne != self._cached_ne or te != self._cached_te:
-            self._cached_ne = ne
-            self._cached_te = te
-            if self._has_plt:
-                self._cached_plt_val = self._plt_rate.evaluate(ne, te)
-            if self._has_prb:
-                self._cached_prb_val = self._prb_rate.evaluate(ne, te)
-            if self._has_prc:
-                self._cached_prc_val = self._prc_rate.evaluate(ne, te)
+        entry = self._last_entry
+        if entry == NULL or entry.flags == 0 or entry.ne != ne or entry.te != te:
+            base = (_hash_ne_te(ne, te) & TRP_CACHE_MASK) << 1
+            e0 = &self._rate_table[base]
+            e1 = &self._rate_table[base + 1]
+            if e0.flags != 0 and e0.ne == ne and e0.te == te:
+                entry = e0
+            elif e1.flags != 0 and e1.ne == ne and e1.te == te:
+                entry = e1
+            else:
+                self._last_entry = NULL
+                if e0.flags == 0:
+                    entry = e0
+                elif e1.flags == 0:
+                    entry = e1
+                else:
+                    e1[0] = e0[0]
+                    entry = e0
+                entry.ne = ne
+                entry.te = te
+                entry.flags = 0
 
-        if self._has_plt and ni > 0.0:
-            power_density += self._cached_plt_val * ne * ni
+        if self._plt_rate is not None and ni > 0.0:
+            if (entry.flags & TRP_FLAG_PLT) == 0:
+                rate_val = self._plt_rate.evaluate(ne, te)
+                entry.plt_val = rate_val
+                entry.flags |= TRP_FLAG_PLT
+            power_density += entry.plt_val * ne * ni
 
         if ni_upper > 0.0:
-            if self._has_prb:
-                power_density += self._cached_prb_val * ne * ni_upper
-            if self._has_prc and nhyd > 0.0:
-                power_density += self._cached_prc_val * nhyd * ni_upper
+            if self._prb_rate is not None:
+                if (entry.flags & TRP_FLAG_PRB) == 0:
+                    rate_val = self._prb_rate.evaluate(ne, te)
+                    entry.prb_val = rate_val
+                    entry.flags |= TRP_FLAG_PRB
+                power_density += entry.prb_val * ne * ni_upper
+
+            if self._prc_rate is not None:
+                if not nhyd_evaluated_ptr[0]:
+                    nhyd = 0.0
+                    for hyd_species in self._hydrogen_species:
+                        nhyd += hyd_species.distribution.density(x, y, z)
+                    nhyd_ptr[0] = nhyd
+                    nhyd_evaluated_ptr[0] = True
+                else:
+                    nhyd = nhyd_ptr[0]
+
+                if nhyd > 0.0:
+                    if (entry.flags & TRP_FLAG_PRC) == 0:
+                        rate_val = self._prc_rate.evaluate(ne, te)
+                        entry.prc_val = rate_val
+                        entry.flags |= TRP_FLAG_PRC
+                    power_density += entry.prc_val * nhyd * ni_upper
+
+        if entry.flags != 0:
+            self._last_entry = entry
 
         return power_density
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
+    cdef double _power_density_with_densities_rz(self, double r, double z, double ne, double te, double ni, double ni_upper, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999:
+
+        cdef:
+            double nhyd, rate_val, power_density = 0.0
+            Function2D hyd_f2d
+            _TRPRateCacheEntry *entry
+            _TRPRateCacheEntry *e0
+            _TRPRateCacheEntry *e1
+            uint64_t base
+
+        if ni <= 0.0 and ni_upper <= 0.0:
+            return 0.0
+
+        entry = self._last_entry
+        if entry == NULL or entry.flags == 0 or entry.ne != ne or entry.te != te:
+            base = (_hash_ne_te(ne, te) & TRP_CACHE_MASK) << 1
+            e0 = &self._rate_table[base]
+            e1 = &self._rate_table[base + 1]
+            if e0.flags != 0 and e0.ne == ne and e0.te == te:
+                entry = e0
+            elif e1.flags != 0 and e1.ne == ne and e1.te == te:
+                entry = e1
+            else:
+                self._last_entry = NULL
+                if e0.flags == 0:
+                    entry = e0
+                elif e1.flags == 0:
+                    entry = e1
+                else:
+                    e1[0] = e0[0]
+                    entry = e0
+                entry.ne = ne
+                entry.te = te
+                entry.flags = 0
+
+        if self._plt_rate is not None and ni > 0.0:
+            if (entry.flags & TRP_FLAG_PLT) == 0:
+                rate_val = self._plt_rate.evaluate(ne, te)
+                entry.plt_val = rate_val
+                entry.flags |= TRP_FLAG_PLT
+            power_density += entry.plt_val * ne * ni
+
+        if ni_upper > 0.0:
+            if self._prb_rate is not None:
+                if (entry.flags & TRP_FLAG_PRB) == 0:
+                    rate_val = self._prb_rate.evaluate(ne, te)
+                    entry.prb_val = rate_val
+                    entry.flags |= TRP_FLAG_PRB
+                power_density += entry.prb_val * ne * ni_upper
+
+            if self._prc_rate is not None:
+                if not nhyd_evaluated_ptr[0]:
+                    nhyd = 0.0
+                    for hyd_f2d in self._hydrogen_f2ds:
+                        nhyd += hyd_f2d.evaluate(r, z)
+                    nhyd_ptr[0] = nhyd
+                    nhyd_evaluated_ptr[0] = True
+                else:
+                    nhyd = nhyd_ptr[0]
+
+                if nhyd > 0.0:
+                    if (entry.flags & TRP_FLAG_PRC) == 0:
+                        rate_val = self._prc_rate.evaluate(ne, te)
+                        entry.prc_val = rate_val
+                        entry.flags |= TRP_FLAG_PRC
+                    power_density += entry.prc_val * nhyd * ni_upper
+
+        if entry.flags != 0:
+            self._last_entry = entry
+
+        return power_density
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
+    cdef double _power_density_at(self, double x, double y, double z, double ne, double te, double *nhyd_ptr, bint *nhyd_evaluated_ptr) except? -1e999:
+
+        cdef double ni, ni_upper
+
+        if self._line_rad_density_func is not None:
+            ni = self._line_rad_density_func.evaluate(x, y, z)
+        else:
+            ni = self._line_rad_dist.density(x, y, z)
+
+        if self._recom_density_func is not None:
+            ni_upper = self._recom_density_func.evaluate(x, y, z)
+        else:
+            ni_upper = self._recom_dist.density(x, y, z)
+
+        return self._power_density_with_densities(x, y, z, ne, te, ni, ni_upper, nhyd_ptr, nhyd_evaluated_ptr)
 
     @cython.boundscheck(False)
     @cython.wraparound(False)
@@ -127,9 +299,9 @@ cdef class TotalRadiatedPower(PlasmaModel):
             double px = point.x
             double py = point.y
             double pz = point.z
-            double ne, nhyd, te
+            double ne, nhyd = 0.0, te
+            bint nhyd_evaluated = False
             double power_density, radiance
-            Species hyd_species
 
         # cache data on first run
         if not self._cache_loaded:
@@ -143,12 +315,7 @@ cdef class TotalRadiatedPower(PlasmaModel):
         if te <= 0.0:
             return spectrum
 
-        nhyd = 0.0
-        if self._has_prc:
-            for hyd_species in self._hydrogen_species:
-                nhyd += hyd_species.distribution.density(px, py, pz)
-
-        power_density = self._power_density_at(px, py, pz, ne, te, nhyd)
+        power_density = self._power_density_at(px, py, pz, ne, te, &nhyd, &nhyd_evaluated)
         if power_density <= 0.0:
             return spectrum
 
@@ -182,6 +349,15 @@ cdef class TotalRadiatedPower(PlasmaModel):
                                "total line radiaton, (element={}, ionisation={})."
                                "".format(self._element.symbol, self._charge))
         self._line_rad_dist = self._line_rad_species.distribution
+        if type(self._line_rad_dist) is Maxwellian:
+            self._line_rad_density_func = (<Maxwellian> self._line_rad_dist)._density
+            if type(self._line_rad_density_func) is AxisymmetricMapper:
+                self._line_rad_f2d = (<AxisymmetricMapper> self._line_rad_density_func).function2d
+            else:
+                self._line_rad_f2d = None
+        else:
+            self._line_rad_density_func = None
+            self._line_rad_f2d = None
 
         # cache recombination species and radiation rate
         self._prb_rate = self._atomic_data.continuum_radiated_power_rate(self._element, self._charge+1)
@@ -192,11 +368,21 @@ cdef class TotalRadiatedPower(PlasmaModel):
                                "recombination/continuum emission, (element={}, ionisation={})."
                                "".format(self._element.symbol, self._charge+1))
         self._recom_dist = self._recom_species.distribution
+        if type(self._recom_dist) is Maxwellian:
+            self._recom_density_func = (<Maxwellian> self._recom_dist)._density
+            if type(self._recom_density_func) is AxisymmetricMapper:
+                self._recom_f2d = (<AxisymmetricMapper> self._recom_density_func).function2d
+            else:
+                self._recom_f2d = None
+        else:
+            self._recom_density_func = None
+            self._recom_f2d = None
 
         # cache hydrogen species and CX radiation rate
         self._prc_rate = self._atomic_data.cx_radiated_power_rate(self._element, self._charge+1)
 
         self._hydrogen_species = []
+        self._hydrogen_f2ds = []
         for hyd_isotope in (hydrogen, deuterium, tritium):
             try:
                 hyd_species = self._plasma.get_composition().get(hyd_isotope, 0)
@@ -204,15 +390,18 @@ cdef class TotalRadiatedPower(PlasmaModel):
                 pass
             else:
                 self._hydrogen_species.append(hyd_species)
+                if self._hydrogen_f2ds is not None:
+                    if type(hyd_species.distribution) is Maxwellian and type((<Maxwellian> hyd_species.distribution)._density) is AxisymmetricMapper:
+                        self._hydrogen_f2ds.append((<AxisymmetricMapper> (<Maxwellian> hyd_species.distribution)._density).function2d)
+                    else:
+                        self._hydrogen_f2ds = None
 
-        self._has_plt = self._plt_rate is not None
-        self._has_prb = self._prb_rate is not None
-        self._has_prc = (self._prc_rate is not None) and (len(self._hydrogen_species) > 0)
-        self._cached_ne = -1.0
-        self._cached_te = -1.0
-        self._cached_plt_val = 0.0
-        self._cached_prb_val = 0.0
-        self._cached_prc_val = 0.0
+        if self._rate_table == NULL:
+            self._rate_table = <_TRPRateCacheEntry *> PyMem_Malloc(sizeof(_TRPRateCacheEntry) * TRP_CACHE_ENTRIES)
+            if self._rate_table == NULL:
+                raise MemoryError()
+        memset(self._rate_table, 0, sizeof(_TRPRateCacheEntry) * TRP_CACHE_ENTRIES)
+        self._last_entry = NULL
 
         self._cache_loaded = True
 
@@ -225,12 +414,15 @@ cdef class TotalRadiatedPower(PlasmaModel):
         self._recom_species = None
         self._line_rad_dist = None
         self._recom_dist = None
+        self._line_rad_density_func = None
+        self._recom_density_func = None
+        self._line_rad_f2d = None
+        self._recom_f2d = None
         self._hydrogen_species = None
+        self._hydrogen_f2ds = None
         self._plt_rate = None
         self._prb_rate = None
         self._prc_rate = None
-        self._has_plt = False
-        self._has_prb = False
-        self._has_prc = False
-        self._cached_ne = -1.0
-        self._cached_te = -1.0
+        self._last_entry = NULL
+        if self._rate_table != NULL:
+            memset(self._rate_table, 0, sizeof(_TRPRateCacheEntry) * TRP_CACHE_ENTRIES)
