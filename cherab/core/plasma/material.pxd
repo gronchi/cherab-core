@@ -16,11 +16,15 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
+cimport numpy as np
 from raysect.optical cimport World, Primitive, Ray, Spectrum, SpectralFunction, Point3D, Vector3D, AffineMatrix3D
 from raysect.optical.material.emitter cimport InhomogeneousVolumeEmitter
+from raysect.core.math.function.float.function2d.interpolate.common cimport MeshKDTree2D
 
 from cherab.core.plasma cimport Plasma
 from cherab.core.atomic cimport AtomicData
+from cherab.core.distribution cimport DistributionFunction
+from cherab.core.math cimport Function2D, Function3D
 
 
 cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
@@ -32,8 +36,21 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
         list _models
         bint _all_total_radiated_power
         bint _all_require_ne
+        bint _cache_loaded
+        bint _models_warmed
+        DistributionFunction _electron_distribution
+        Function3D _ne_func, _te_func
+        Function2D _ne_f2d, _te_f2d
+        MeshKDTree2D _shared_kdtree
+        bint _kdtree_zero_outside
+        bint _kdtree_piecewise_constant
+        np.ndarray _cell_map
+        np.int32_t[::1] _cell_map_mv
         Point3D _point
         Vector3D _direction
         bint _dir_cache_valid
         double _cached_dir_x, _cached_dir_y, _cached_dir_z
+
+    cdef object __weakref__
+    cdef int _populate_cache(self) except -1
 

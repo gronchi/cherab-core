@@ -21,6 +21,7 @@
 from libc.math cimport sqrt, atan2, M_PI
 
 from raysect.core.math cimport Vector3D
+from raysect.core.math.vector cimport new_vector3d
 from raysect.core.math.function.float cimport autowrap_function1d, autowrap_function2d, autowrap_function3d
 from raysect.core.math.function.vector3d cimport autowrap_function2d as autowrap_vectorfunction2d
 from raysect.core cimport rotate_z
@@ -316,11 +317,20 @@ cdef class VectorAxisymmetricMapper(VectorFunction3D):
     cdef Vector3D evaluate(self, double x, double y, double z):
         """Return the value of function2d when it is y-axis symmetrically
         extended to the 3D space."""
-        cdef double r, phi
+        cdef:
+            double r, inv_r, cos_phi, sin_phi
+            Vector3D v
 
-        # convert to cylindrical coordinates
-        phi = atan2(y, x) / M_PI * 180
-        r, z = sqrt(x*x + y*y), z
+        r = sqrt(x * x + y * y)
+        v = self.function2d.evaluate(r, z)
+        if r == 0.0:
+            return new_vector3d(v.x, v.y, v.z)
 
-        # perform axisymmetric rotation
-        return self.function2d.evaluate(r, z).transform(rotate_z(phi))
+        inv_r = 1.0 / r
+        cos_phi = x * inv_r
+        sin_phi = y * inv_r
+        return new_vector3d(
+            cos_phi * v.x - sin_phi * v.y,
+            sin_phi * v.x + cos_phi * v.y,
+            v.z
+        )
