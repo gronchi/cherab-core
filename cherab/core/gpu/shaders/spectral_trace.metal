@@ -8,6 +8,8 @@ constant float INV_SQRT2PI_F       = 0.39894228040143267794f;
 constant float INV_SPEED_LIGHT     = 1.0f / 299792458.0f;
 constant float ZEEMAN_COEFF        = 5.78838180123e-5f / 1239.8419738620933f;
 constant float GAUSS_CUTOFF        = 5.5f;
+constant float STARK_CUTOFF        = 50.0f;
+constant float STARK_NORM_COEFF    = 2.641279471021934f;
 
 constant uint MAT_ABSORBING        = 0;
 constant uint MAT_ROUGH_CONDUCTOR  = 1;
@@ -17,8 +19,17 @@ constant uint MAT_LAMBERT          = 3;
 constant uint OBS_FIBREOPTIC       = 1;
 constant uint OBS_SIGHTLINE        = 2;
 
-constant uint LINESHAPE_GAUSSIAN   = 0;
-constant uint LINESHAPE_ZEEMAN     = 1;
+constant uint LINESHAPE_GAUSSIAN     = 0;
+constant uint LINESHAPE_ZEEMAN       = 1;
+constant uint LINESHAPE_PARAM_ZEEMAN = 2;
+constant uint LINESHAPE_STARK        = 3;
+constant uint LINESHAPE_BES_MSE      = 4;
+
+constant float BES_STARK_FACTOR      = 2.77e-8f;
+
+constant uint BEAM_FLAG_ANALYTIC_GAUSS = 1u;
+constant uint BEAM_FLAG_CLAMP_ZERO     = 2u;
+constant uint BEAM_FLAG_HAS_BFIELD     = 4u;
 
 constant uint ZEEMAN_PI            = 0;
 constant uint ZEEMAN_SIGMA         = 1;
@@ -73,6 +84,17 @@ struct SpectralParams {
     float4 w2p_row0;
     float4 w2p_row1;
     float4 w2p_row2;
+
+    uint   n_beams;
+    uint   pad_b0;
+    uint   pad_b1;
+    uint   pad_b2;
+
+    // PinholeCamera geometry (used by render_pinhole_spectral; keeps buffer count <= 30)
+    float4 cam_origin_sx;  // xyz = origin,  w = image_start_x
+    float4 cam_right_sy;   // xyz = right,   w = image_start_y
+    float4 cam_up_delta;   // xyz = up,      w = image_delta
+    float4 cam_fwd_sens;   // xyz = forward, w = sensitivity
 };
 
 struct InstanceInfo {
@@ -99,11 +121,35 @@ struct MaterialInfo {
     uint  pad;
 };
 
+struct BeamMeta {
+    float4 w2b_row0;
+    float4 w2b_row1;
+    float4 w2b_row2;
+    float4 b2p_rot0;     // xyz = beam->plasma rot row 0, w = sigma0
+    float4 b2p_rot1;     // xyz = beam->plasma rot row 1, w = tanxdiv
+    float4 b2p_rot2;     // xyz = beam->plasma rot row 2, w = tanydiv
+    float4 geom_params;  // x = length, y = clamp_sigma, z = step_size, w = speed_ms
+    uint4  dims;         // x = nx, y = ny, z = nz, w = flags
+    uint4  offsets_a;    // x = line_meta_off_f4, y = atten_off_f4, z = bfield_off_f4, w = n_lines
+    uint4  offsets_b;    // x = n_atten, y = min_samples, z = w2p_off_f4, w = pad
+};
+
+struct BeamLineMeta {
+    float wavelength;
+    uint  lineshape_type; // 0=Gauss, 1=Zeeman, 2=ParamZeeman, 3=Stark, 4=BES_MSE
+    uint  zeeman_pol;     // 0=pi, 1=sigma, 2=no
+    float alpha;
+    uint  slot0_off_f4;
+    uint  slot1_off_f4;
+    uint  flags;          // bit0 = slot1 is spatially constant (1 float4)
+    uint  pad;
+};
+
 struct LineMeta {
     float wavelength;
-    uint  lineshape_type;   // 0 = GaussianLine, 1 = ZeemanTriplet
+    uint  lineshape_type;   // 0 = Gaussian, 1 = ZeemanTriplet, 2 = ParametrisedZeeman, 3 = StarkBroadened
     uint  zeeman_pol;       // 0 = pi, 1 = sigma, 2 = no
-    uint  pad;
+    float alpha;            // ParametrisedZeemanTriplet alpha (nm / T)
 };
 
 inline uint pcg_next(thread uint &state) {
@@ -132,6 +178,22 @@ inline uint laine_karras_perm(uint x, uint seed) {
 
 inline uint owen_scramble(uint x, uint seed) {
     return reverse_bits(laine_karras_perm(reverse_bits(x), seed));
+}
+
+inline float2 sobol2_owen(uint idx, uint seed) {
+    uint x0 = reverse_bits(idx);
+    uint x1 = 0u;
+    uint tmp = idx;
+    for (uint b = 0u; tmp != 0u; ++b, tmp >>= 1u) {
+        if (tmp & 1u) {
+            x1 ^= SOBOL_V1[b];
+        }
+    }
+    const float inv32 = 1.0f / 4294967296.0f;
+    return float2(
+        float(owen_scramble(x0, seed ^ 0x1b873593u)) * inv32,
+        float(owen_scramble(x1, seed ^ 0x85ebca6bu)) * inv32
+    );
 }
 
 inline float4 sobol4_owen(uint idx, uint seed) {
@@ -261,6 +323,92 @@ inline void splat_gaussian_line_coop(
                     else            spec_row[b] += scale * frac;
                 }
             }
+        }
+    }
+}
+
+constant float STARK_GL_T[5] = {0.046910077f, 0.230765345f, 0.500000000f, 0.769234655f, 0.953089923f};
+constant float STARK_GL_W[5] = {0.118463443f, 0.239314335f, 0.284444444f, 0.239314335f, 0.118463443f};
+
+// 32-lane SIMD-cooperative Lomanowski (2015) modified-Lorentzian Stark splat:
+//   L(x) = ((0.5*fwhm)^1.5 / STARK_NORM_COEFF) / (|x - x0|^2.5 + (0.5*fwhm)^2.5), |x-x0| <= 50*fwhm
+inline void splat_stark_lorentzian_coop(
+    float radiance, float center_wl, float fwhm_wl, float weight_scale,
+    constant SpectralParams &params,
+    threadgroup float *tg_spec,
+    device float      *spec_row,
+    bool               use_shared,
+    uint               lane
+) {
+    if (radiance <= 0.0f || fwhm_wl <= 0.0f || weight_scale <= 0.0f) return;
+
+    float min_wl = params.min_wavelength;
+    float max_wl = params.max_wavelength;
+    float dwl    = params.delta_wavelength;
+
+    float lo_cut = center_wl - STARK_CUTOFF * fwhm_wl;
+    float hi_cut = center_wl + STARK_CUTOFF * fwhm_wl;
+    if (max_wl < lo_cut || min_wl > hi_cut) return;
+
+    int i_start = max(0, int(floor((lo_cut - min_wl) / dwl)));
+    int i_end   = min(int(params.bins), int(ceil((hi_cut - min_wl) / dwl)));
+    if (i_start >= i_end) return;
+
+    int b0 = (i_start & ~31) + int(lane);
+    if (b0 < i_start) b0 += 32;
+    if (b0 >= i_end) return;
+
+    float h      = 0.5f * fwhm_wl;
+    float sh     = sqrt(h);
+    float h15    = h * sh;
+    float a_term = h * h15;
+    float amp    = (radiance * weight_scale * h15) / STARK_NORM_COEFF;
+
+    if (dwl < 0.08f * fwhm_wl) {
+        if (use_shared) {
+            for (int b = b0; b < i_end; b += 32) {
+                float ax = fabs(min_wl + (float(b) + 0.5f) * dwl - center_wl);
+                tg_spec[b] += amp / ((ax * ax) * sqrt(ax) + a_term);
+            }
+        } else {
+            for (int b = b0; b < i_end; b += 32) {
+                float ax = fabs(min_wl + (float(b) + 0.5f) * dwl - center_wl);
+                spec_row[b] += amp / ((ax * ax) * sqrt(ax) + a_term);
+            }
+        }
+    } else {
+        // Exact 5-point Gauss-Legendre quadrature over each bin [x_lo, x_lo + dwl]
+        for (int b = b0; b < i_end; b += 32) {
+            float x_lo = min_wl + float(b) * dwl;
+            float acc = 0.0f;
+            for (int q = 0; q < 5; ++q) {
+                float ax = fabs(x_lo + STARK_GL_T[q] * dwl - center_wl);
+                acc += STARK_GL_W[q] / ((ax * ax) * sqrt(ax) + a_term);
+            }
+            if (use_shared) tg_spec[b]  += amp * acc;
+            else            spec_row[b] += amp * acc;
+        }
+    }
+}
+
+inline void splat_component_coop(
+    float comp_rad, float center_wl, float sigma, float fwhm_stark, float lorentz_w,
+    bool is_stark, float w_scale,
+    constant SpectralParams &params,
+    threadgroup float *tg_spec,
+    device float      *spec_row,
+    bool               use_shared,
+    uint               lane
+) {
+    if (!is_stark) {
+        splat_gaussian_line_coop(comp_rad, center_wl, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+    } else {
+        float gw = 1.0f - lorentz_w;
+        if (gw > 0.0f && sigma > 0.0f) {
+            splat_gaussian_line_coop(gw * comp_rad, center_wl, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+        }
+        if (lorentz_w > 0.0f && fwhm_stark > 0.0f) {
+            splat_stark_lorentzian_coop(lorentz_w * comp_rad, center_wl, fwhm_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
         }
     }
 }
@@ -524,7 +672,7 @@ inline void integrate_axisymmetric_plasma_spectral_coop(
     device const uint          *bgrid_offsets,
     device const int           *bgrid_edges,
     device const LineMeta      *line_meta,
-    device const float2        *line_rad_sigma,
+    device const float4        *line_rad_sigma,
     device const float4        *line_vel,
     device const float4        *tri_bfield,
     device const float         *tri_cont,
@@ -634,12 +782,15 @@ inline void integrate_axisymmetric_plasma_spectral_coop(
                         }
 
                         for (uint l = 0u; l < params.n_lines; ++l) {
-                            float2 rs = line_rad_sigma[lbase + l];
-                            if (rs.x <= 0.0f || rs.y <= 0.0f) continue;
+                            float4 rs = line_rad_sigma[lbase + l];
+                            if (rs.x <= 0.0f || (rs.y <= 0.0f && rs.z <= 0.0f)) continue;
 
                             LineMeta lm = line_meta[l];
-                            float rad = rs.x * du_sub;
-                            float sigma = rs.y;
+                            float rad        = rs.x * du_sub;
+                            float sigma      = rs.y;
+                            float fwhm_stark = rs.z;
+                            float lorentz_w  = rs.w;
+                            bool  is_stark   = (lm.lineshape_type == LINESHAPE_STARK);
 
                             float3 vel = eval_axisym_or_const_vec(line_vel[lbase + l], pm.x, pm.y);
                             float dopp_factor = 1.0f + dot(vel, obs_dir) * INV_SPEED_LIGHT;
@@ -657,18 +808,25 @@ inline void integrate_axisymmetric_plasma_spectral_coop(
                             } else {
                                 if (b_magn <= 1e-12f) {
                                     float r_eff = (lm.zeeman_pol == ZEEMAN_NO) ? rad : (0.5f * rad);
-                                    splat_gaussian_line_coop(r_eff, wl_center, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                                    splat_component_coop(r_eff, wl_center, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
                                 } else {
                                     if (lm.zeeman_pol != ZEEMAN_SIGMA) {
-                                        splat_gaussian_line_coop(0.5f * sin_sqr * rad, wl_center, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                                        splat_component_coop(0.5f * sin_sqr * rad, wl_center, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
                                     }
                                     if (lm.zeeman_pol != ZEEMAN_PI) {
                                         float comp_rad = (0.25f * sin_sqr + 0.5f * cos_sqr) * rad;
-                                        float eps_z = lm.wavelength * ZEEMAN_COEFF * b_magn;
-                                        float wl_minus = (lm.wavelength + lm.wavelength * eps_z / max(1e-6f, 1.0f - eps_z)) * dopp_factor;
-                                        float wl_plus  = (lm.wavelength - lm.wavelength * eps_z / (1.0f + eps_z)) * dopp_factor;
-                                        splat_gaussian_line_coop(comp_rad, wl_minus, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
-                                        splat_gaussian_line_coop(comp_rad, wl_plus,  sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                                        float wl_minus, wl_plus;
+                                        if (lm.lineshape_type == LINESHAPE_PARAM_ZEEMAN) {
+                                            float half_d = 0.5f * lm.alpha * b_magn;
+                                            wl_plus  = (lm.wavelength + half_d) * dopp_factor;
+                                            wl_minus = (lm.wavelength - half_d) * dopp_factor;
+                                        } else {
+                                            float eps_z = lm.wavelength * ZEEMAN_COEFF * b_magn;
+                                            wl_minus = (lm.wavelength + lm.wavelength * eps_z / max(1e-6f, 1.0f - eps_z)) * dopp_factor;
+                                            wl_plus  = (lm.wavelength - lm.wavelength * eps_z / (1.0f + eps_z)) * dopp_factor;
+                                        }
+                                        splat_component_coop(comp_rad, wl_minus, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                                        splat_component_coop(comp_rad, wl_plus,  sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
                                     }
                                 }
                             }
@@ -777,92 +935,322 @@ inline void integrate_axisymmetric_plasma_spectral_coop(
 }
 
 // ============================================================================
-// KERNEL: 32-Thread SIMD-Group Cooperative Spectral Observer0D / Multi-Chord Fan
-//   Dispatched as: threadgroups = (cur_samples, n_chords, 1), threadsPerTG = (32, 1, 1)
-//   Coalesced AoS output: out_spectra[(chord_id * cur_samples + sample_local) * bins + b]
+// 32-lane SIMD-Cooperative 3D Neutral Beam / CXRS / BES-MSE Volume Integrator
+//   - Supports multiple overlapping 3D Beam volumes (full/half/third energy)
+//   - Exact analytic transverse Gaussian + 1D axial attenuation LUT for SingleRayAttenuator
+//   - Exact trilinear 3D frustum grid for plasma CX/BES coefficients, B-field, velocity
+//   - Supports BeamCXLine (Gaussian, Zeeman, ParametrisedZeeman, Stark) & BeamEmissionLine (MSE 9-line multiplet)
+//   - Handles B = 0 cleanly across all lineshapes!
 // ============================================================================
-kernel void render_observer0d_spectral(
-    instance_acceleration_structure accel          [[buffer(0)]],
-    constant SpectralParams         &params        [[buffer(1)]],
-    device const InstanceInfo       *instances     [[buffer(2)]],
-    device const MeshInfo           *meshes        [[buffer(3)]],
-    device const packed_float3      *verts_3d      [[buffer(4)]],
-    device const packed_uint3       *tris_3d       [[buffer(5)]],
-    device const packed_float3      *vnorms_3d     [[buffer(6)]],
-    device const packed_uint3       *vnorm_tris    [[buffer(7)]],
-    device const MaterialInfo       *materials     [[buffer(8)]],
-    device const float2             *nk_table      [[buffer(9)]],   // 32 knots per reflective material
-    device const float2             *verts_2d      [[buffer(10)]],
-    device const packed_int3        *tris_2d       [[buffer(11)]],
-    device const packed_int3        *nbrs_2d       [[buffer(12)]],
-    device const uint               *grid_off      [[buffer(13)]],
-    device const int                *grid_tris     [[buffer(14)]],
-    device const float4             *bedge_p01     [[buffer(15)]],
-    device const float4             *bedge_nc      [[buffer(16)]],
-    device const int                *bedge_tri     [[buffer(17)]],
-    device const uint               *bgrid_off     [[buffer(18)]],
-    device const int                *bgrid_edges   [[buffer(19)]],
-    device const LineMeta           *line_meta     [[buffer(20)]],
-    device const float2             *line_rad_sig  [[buffer(21)]],
-    device const float4             *line_vel      [[buffer(22)]],
-    device const float4             *tri_bfield    [[buffer(23)]],
-    device const float              *tri_cont      [[buffer(24)]],
-    device float                    *out_spectra   [[buffer(25)]],  // AoS: [n_chords, cur_samples, bins]
-    device uint                     *out_rays      [[buffer(26)]],  // [n_chords, cur_samples]
-    device const uchar              *tri_flags     [[buffer(27)]],
-    device const ChordGeom          *chords        [[buffer(28)]],
-    threadgroup float               *tg_spec       [[threadgroup(0)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_threadgroup]]
+inline float sample_beam_atten_1d(
+    device const float *atten,
+    uint n_atten,
+    float w
 ) {
-    uint sample_local = tgid.x;
-    uint chord_id     = tgid.y;
-    if (sample_local >= params.cur_samples || chord_id >= params.n_chords) return;
+    if (n_atten <= 1u) return atten[0];
+    float fz = clamp(w * float(n_atten - 1u), 0.0f, float(n_atten - 1u));
+    uint z0 = min(uint(fz), n_atten - 2u);
+    float tz = fz - float(z0);
+    return mix(atten[z0], atten[z0 + 1u], tz);
+}
 
-    size_t row_idx = size_t(chord_id) * size_t(params.cur_samples) + size_t(sample_local);
-    bool use_shared = (params.bins <= SHARED_SPEC_MAX_BINS);
-    device float *spec_row = out_spectra + row_idx * size_t(params.bins);
+inline float4 sample_beam_grid_3d(
+    device const float4 *grid,
+    uint nx, uint ny, uint nz,
+    float u, float v, float w
+) {
+    float fx = clamp(0.5f * (u + 1.0f) * float(nx - 1u), 0.0f, float(nx - 1u));
+    float fy = clamp(0.5f * (v + 1.0f) * float(ny - 1u), 0.0f, float(ny - 1u));
+    float fz = clamp(w * float(nz - 1u), 0.0f, float(nz - 1u));
 
-    // Zero accumulation buffer (each lane zeros its bank-aligned bins b ≡ lane mod 32)
-    if (use_shared) {
-        for (uint b = lane; b < params.bins; b += 32u) tg_spec[b] = 0.0f;
-    } else {
-        for (uint b = lane; b < params.bins; b += 32u) spec_row[b] = 0.0f;
+    uint x0 = min(uint(fx), nx - 2u);
+    uint y0 = min(uint(fy), ny - 2u);
+    uint z0 = min(uint(fz), nz - 2u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float tz = fz - float(z0);
+
+    uint stride_y = nx;
+    uint stride_z = nx * ny;
+    uint base0 = z0 * stride_z + y0 * stride_y + x0;
+    uint base1 = base0 + stride_z;
+
+    float4 c00 = mix(grid[base0],                grid[base0 + 1u],            tx);
+    float4 c10 = mix(grid[base0 + stride_y],     grid[base0 + stride_y + 1u], tx);
+    float4 c01 = mix(grid[base1],                grid[base1 + 1u],            tx);
+    float4 c11 = mix(grid[base1 + stride_y],     grid[base1 + stride_y + 1u], tx);
+
+    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
+}
+
+inline void integrate_beams_spectral_coop(
+    float3 w_origin, float3 w_dir, float t_hit,
+    float proj_weight,
+    float my_thr,
+    constant SpectralParams &params,
+    device const float4     *beam_blob,
+    threadgroup float       *tg_spec,
+    device float            *spec_row,
+    bool                     use_shared,
+    uint                     lane
+) {
+    device const BeamMeta *beams = (device const BeamMeta *)(beam_blob);
+    float inv_span = float(CONT_KNOTS - 1u) / max(1e-9f, params.max_wavelength - params.min_wavelength);
+
+    for (uint b_idx = 0u; b_idx < params.n_beams; ++b_idx) {
+        BeamMeta bm = beams[b_idx];
+        uint n_lines = bm.offsets_a.w;
+        if (n_lines == 0u) continue;
+
+        // Transform world ray into beam-local space
+        float3 bs = float3(
+            dot(bm.w2b_row0.xyz, w_origin) + bm.w2b_row0.w,
+            dot(bm.w2b_row1.xyz, w_origin) + bm.w2b_row1.w,
+            dot(bm.w2b_row2.xyz, w_origin) + bm.w2b_row2.w
+        );
+        float3 bd = float3(
+            dot(bm.w2b_row0.xyz, w_dir),
+            dot(bm.w2b_row1.xyz, w_dir),
+            dot(bm.w2b_row2.xyz, w_dir)
+        );
+
+        float sigma0      = bm.b2p_rot0.w;
+        float tanx        = bm.b2p_rot1.w;
+        float tany        = bm.b2p_rot2.w;
+        float beam_len    = bm.geom_params.x;
+        float clamp_sigma = bm.geom_params.y;
+        float step_size   = bm.geom_params.z;
+        float speed_ms    = bm.geom_params.w;
+
+        float max_tan = max(tanx, tany);
+        float r_max   = clamp_sigma * sqrt(sigma0 * sigma0 + (beam_len * max_tan) * (beam_len * max_tan));
+
+        float t_enter, t_exit;
+        if (!intersect_cylinder(bs, bd, r_max, 0.0f, beam_len, t_hit, t_enter, t_exit)) {
+            continue;
+        }
+        float seg_len = t_exit - t_enter;
+        if (seg_len <= 1e-7f) continue;
+
+        uint nx    = bm.dims.x;
+        uint ny    = bm.dims.y;
+        uint nz    = bm.dims.z;
+        uint flags = bm.dims.w;
+        bool analytic_gauss = ((flags & BEAM_FLAG_ANALYTIC_GAUSS) != 0u);
+        bool has_bfield     = ((flags & BEAM_FLAG_HAS_BFIELD) != 0u);
+
+        uint lm_off_f4   = bm.offsets_a.x;
+        uint att_off_f4  = bm.offsets_a.y;
+        uint bf_off_f4   = bm.offsets_a.z;
+        uint n_atten     = bm.offsets_b.x;
+        uint min_samples = bm.offsets_b.y;
+        uint w2p_off_f4  = bm.offsets_b.z;
+
+        device const BeamLineMeta *blines = (device const BeamLineMeta *)(beam_blob + lm_off_f4);
+        device const float *atten_ptr     = (device const float *)(beam_blob + att_off_f4);
+        device const float4 *bf_grid      = beam_blob + bf_off_f4;
+
+        float3 w2p_r0 = beam_blob[w2p_off_f4 + 0u].xyz;
+        float3 w2p_r1 = beam_blob[w2p_off_f4 + 1u].xyz;
+        float3 w2p_r2 = beam_blob[w2p_off_f4 + 2u].xyz;
+        float3 obs_dir_p = normalize(float3(dot(w2p_r0, w_dir), dot(w2p_r1, w_dir), dot(w2p_r2, w_dir)));
+
+        float min_step    = max(1e-4f, 0.2f * sigma0);
+        float target_step = min(max(step_size, min_step), max(0.35f * sigma0, 0.005f));
+        uint n_steps      = clamp(uint(ceil(seg_len / target_step)), max(min_samples, 16u), 512u);
+        float dt          = seg_len / float(n_steps);
+        float ds_world    = dt * length(bd);
+        float clamp_sig2  = clamp_sigma * clamp_sigma;
+        float inv_clamp   = 1.0f / max(1e-6f, clamp_sigma);
+        float inv_len     = 1.0f / max(1e-6f, beam_len);
+        float s02         = sigma0 * sigma0;
+
+        for (uint s = 0u; s < n_steps; ++s) {
+            float t_mid = t_enter + (float(s) + 0.5f) * dt;
+            float3 p    = bs + t_mid * bd;
+            if (p.z < 0.0f || p.z > beam_len) continue;
+
+            float ztx = p.z * tanx;
+            float zty = p.z * tany;
+            float sx  = sqrt(s02 + ztx * ztx);
+            float sy  = sqrt(s02 + zty * zty);
+            float nx_r = p.x / sx;
+            float ny_r = p.y / sy;
+            float norm_r2 = nx_r * nx_r + ny_r * ny_r;
+            if (norm_r2 > clamp_sig2) continue;
+
+            float w_coord = clamp(p.z * inv_len, 0.0f, 1.0f);
+            float n_beam = 1.0f;
+            if (analytic_gauss) {
+                float n_lin = sample_beam_atten_1d(atten_ptr, n_atten, w_coord);
+                if (n_lin <= 0.0f) continue;
+                n_beam = n_lin * exp(-0.5f * norm_r2) / (2.0f * PI_F * sx * sy);
+                if (n_beam <= 0.0f) continue;
+            }
+
+            float u_coord = clamp(nx_r * inv_clamp, -1.0f, 1.0f);
+            float v_coord = clamp(ny_r * inv_clamp, -1.0f, 1.0f);
+
+            float3 b_vec = float3(0.0f);
+            float b_magn = 0.0f;
+            float cos_sqr = 0.0f, sin_sqr = 1.0f;
+            if (has_bfield) {
+                b_vec = sample_beam_grid_3d(bf_grid, nx, ny, nz, u_coord, v_coord, w_coord).xyz;
+                b_magn = length(b_vec);
+                if (b_magn > 1e-12f) {
+                    float cdot = dot(b_vec, obs_dir_p) / b_magn;
+                    cos_sqr = cdot * cdot;
+                    sin_sqr = max(0.0f, 1.0f - cos_sqr);
+                }
+            }
+
+            for (uint l = 0u; l < n_lines; ++l) {
+                BeamLineMeta blm = blines[l];
+                float4 s0 = sample_beam_grid_3d(beam_blob + blm.slot0_off_f4, nx, ny, nz, u_coord, v_coord, w_coord);
+                float rad = s0.x * n_beam * ds_world;
+                if (rad <= 0.0f || (s0.y <= 0.0f && s0.z <= 0.0f)) continue;
+
+                float4 s1 = ((blm.flags & 1u) != 0u)
+                    ? beam_blob[blm.slot1_off_f4]
+                    : sample_beam_grid_3d(beam_blob + blm.slot1_off_f4, nx, ny, nz, u_coord, v_coord, w_coord);
+
+                if (blm.lineshape_type == LINESHAPE_BES_MSE) {
+                    // Exact analytic beam direction + divergence in plasma space
+                    float3 bdir_loc;
+                    if (p.z <= 0.0f) {
+                        bdir_loc = float3(0.0f, 0.0f, 1.0f);
+                    } else {
+                        float ztx2 = ztx * ztx;
+                        float zty2 = zty * zty;
+                        bdir_loc = normalize(float3(
+                            p.x * ztx2 / (s02 + ztx2),
+                            p.y * zty2 / (s02 + zty2),
+                            p.z
+                        ));
+                    }
+                    float3 bdir_p = normalize(float3(
+                        dot(bm.b2p_rot0.xyz, bdir_loc),
+                        dot(bm.b2p_rot1.xyz, bdir_loc),
+                        dot(bm.b2p_rot2.xyz, bdir_loc)
+                    ));
+                    float3 v_beam_p = bdir_p * speed_ms;
+                    float wl_center = blm.wavelength * (1.0f + dot(v_beam_p, obs_dir_p) * INV_SPEED_LIGHT);
+
+                    float u_k = clamp((wl_center - params.min_wavelength) * inv_span, 0.0f, float(CONT_KNOTS - 1u));
+                    uint k0 = min(uint(floor(u_k)), CONT_KNOTS - 2u);
+                    float t0 = simd_shuffle(my_thr, ushort(k0));
+                    float t1 = simd_shuffle(my_thr, ushort(k0 + 1u));
+                    float w_scale = proj_weight * mix(t0, t1, u_k - float(k0));
+
+                    float sigma = s0.y;
+                    float stark_split = has_bfield ? (BES_STARK_FACTOR * length(cross(v_beam_p, b_vec))) : 0.0f;
+
+                    if (stark_split <= 1e-12f) {
+                        // B = 0 or v_beam || B: all 9 MSE components collapse identically to central_wavelength
+                        splat_gaussian_line_coop(rad, wl_center, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                    } else {
+                        float w_s1  = s1.x;
+                        float w_pi2 = s1.y;
+                        float w_pi3 = s1.z;
+                        float w_pi4 = s1.w;
+                        float w_s0  = max(0.0f, 1.0f - 2.0f * (w_s1 + w_pi2 + w_pi3 + w_pi4));
+
+                        splat_gaussian_line_coop(rad * w_s0,  wl_center,                     sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_s1,  wl_center + stark_split,       sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_s1,  wl_center - stark_split,       sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi2, wl_center + 2.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi2, wl_center - 2.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi3, wl_center + 3.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi3, wl_center - 3.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi4, wl_center + 4.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        splat_gaussian_line_coop(rad * w_pi4, wl_center - 4.0f * stark_split, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                    }
+                } else {
+                    float sigma      = s0.y;
+                    float fwhm_stark = s0.z;
+                    float lorentz_w  = s0.w;
+                    bool  is_stark   = (blm.lineshape_type == LINESHAPE_STARK);
+
+                    float dopp_factor = 1.0f + dot(s1.xyz, obs_dir_p) * INV_SPEED_LIGHT;
+                    float wl_center   = blm.wavelength * dopp_factor;
+
+                    float u_k = clamp((wl_center - params.min_wavelength) * inv_span, 0.0f, float(CONT_KNOTS - 1u));
+                    uint k0 = min(uint(floor(u_k)), CONT_KNOTS - 2u);
+                    float t0 = simd_shuffle(my_thr, ushort(k0));
+                    float t1 = simd_shuffle(my_thr, ushort(k0 + 1u));
+                    float w_scale = proj_weight * mix(t0, t1, u_k - float(k0));
+
+                    if (blm.lineshape_type == LINESHAPE_GAUSSIAN) {
+                        splat_gaussian_line_coop(rad, wl_center, sigma, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                    } else {
+                        if (b_magn <= 1e-12f) {
+                            float r_eff = (blm.zeeman_pol == ZEEMAN_NO) ? rad : (0.5f * rad);
+                            splat_component_coop(r_eff, wl_center, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                        } else {
+                            if (blm.zeeman_pol != ZEEMAN_SIGMA) {
+                                splat_component_coop(0.5f * sin_sqr * rad, wl_center, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                            }
+                            if (blm.zeeman_pol != ZEEMAN_PI) {
+                                float comp_rad = (0.25f * sin_sqr + 0.5f * cos_sqr) * rad;
+                                float wl_minus, wl_plus;
+                                if (blm.lineshape_type == LINESHAPE_PARAM_ZEEMAN) {
+                                    float half_d = 0.5f * blm.alpha * b_magn;
+                                    wl_plus  = (blm.wavelength + half_d) * dopp_factor;
+                                    wl_minus = (blm.wavelength - half_d) * dopp_factor;
+                                } else {
+                                    float eps_z = blm.wavelength * ZEEMAN_COEFF * b_magn;
+                                    wl_minus = (blm.wavelength + blm.wavelength * eps_z / max(1e-6f, 1.0f - eps_z)) * dopp_factor;
+                                    wl_plus  = (blm.wavelength - blm.wavelength * eps_z / (1.0f + eps_z)) * dopp_factor;
+                                }
+                                splat_component_coop(comp_rad, wl_minus, sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                                splat_component_coop(comp_rad, wl_plus,  sigma, fwhm_stark, lorentz_w, is_stark, w_scale, params, tg_spec, spec_row, use_shared, lane);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+}
 
-    // All 32 lanes share the exact same RNG sequence & ray trajectory (ZERO divergence!)
-    uint sample_id  = params.sample_offset + sample_local;
-    uint chord_seed = (params.seed ^ (chord_id * 2654435761u)) | 1u;
-    uint rng = (sample_id + 1u) * 1664525u ^ (chord_seed * 1013904223u) ^ 0x9e3779b9u;
-    pcg_next(rng);
-
-    ChordGeom cg = chords[chord_id];
-    float3 obs_origin  = cg.origin_rad.xyz;
-    float3 obs_right   = cg.right_cos.xyz;
-    float3 obs_up      = cg.up_type.xyz;
-    float3 obs_forward = cg.fwd_sens.xyz;
-
-    float3 ray_origin, ray_dir;
-    float proj_weight;
-    if (cg.up_type.w >= 0.5f) {
-        float radius  = cg.origin_rad.w;
-        float cos_max = cg.right_cos.w;
-        // Owen-scrambled 4D Sobol QMC for optimal aperture + cone stratification
-        float4 q4 = sobol4_owen(sample_id, chord_seed);
-        float r_disk = radius * sqrt(q4.x), phi_p = 2.0f * PI_F * q4.y;
-        float cos_t = 1.0f - q4.z * (1.0f - cos_max);
-        float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
-        float phi_d = 2.0f * PI_F * q4.w;
-        float3 ldir = float3(sin_t * cos(phi_d), sin_t * sin(phi_d), cos_t);
-        ray_origin  = obs_origin + (r_disk * cos(phi_p)) * obs_right + (r_disk * sin(phi_p)) * obs_up;
-        ray_dir     = normalize(ldir.x * obs_right + ldir.y * obs_up + ldir.z * obs_forward);
-        proj_weight = cos_t;
-    } else {
-        ray_origin  = obs_origin;
-        ray_dir     = normalize(obs_forward);
-        proj_weight = 1.0f;
-    }
-
+// ============================================================================
+// Shared 32-lane cooperative spectral path tracer (used by both Observer0D/Fan & PinholeCamera 2D)
+inline void trace_spectral_ray_coop(
+    float3 ray_origin, float3 ray_dir, float proj_weight,
+    uint rng, size_t row_idx,
+    instance_acceleration_structure accel,
+    constant SpectralParams        &params,
+    device const InstanceInfo      *instances,
+    device const MeshInfo          *meshes,
+    device const packed_float3     *verts_3d,
+    device const packed_uint3      *tris_3d,
+    device const packed_float3     *vnorms_3d,
+    device const packed_uint3      *vnorm_tris,
+    device const MaterialInfo      *materials,
+    device const float2            *nk_table,
+    device const float2            *verts_2d,
+    device const packed_int3       *tris_2d,
+    device const packed_int3       *nbrs_2d,
+    device const uint              *grid_off,
+    device const int               *grid_tris,
+    device const float4            *bedge_p01,
+    device const float4            *bedge_nc,
+    device const int               *bedge_tri,
+    device const uint              *bgrid_off,
+    device const int               *bgrid_edges,
+    device const LineMeta          *line_meta,
+    device const float4            *line_rad_sig,
+    device const float4            *line_vel,
+    device const float4            *tri_bfield,
+    device const float             *tri_cont,
+    device const uchar             *tri_flags,
+    device const float4            *beam_blob,
+    device float                   *spec_row,
+    device uint                    *out_rays,
+    threadgroup float              *tg_spec,
+    bool                            use_shared,
+    uint                            lane
+) {
     intersector<triangle_data, instancing> inter;
     inter.assume_geometry_type(geometry_type::triangle);
     inter.force_opacity(forced_opacity::opaque);
@@ -920,6 +1308,14 @@ kernel void render_observer0d_spectral(
             );
         }
 
+        if (params.n_beams > 0u) {
+            integrate_beams_spectral_coop(
+                ray_origin, ray_dir, t_hit, proj_weight,
+                my_thr, params, beam_blob,
+                tg_spec, spec_row, use_shared, lane
+            );
+        }
+
         if (!hit_wall) break;
 
         InstanceInfo inst = instances[hit_inst];
@@ -958,7 +1354,6 @@ kernel void render_observer0d_spectral(
             float ci = fabs(dot(o_loc, h_loc));
             float geom_w = (G * ci) / max(1e-7f, i_loc.z * h_loc.z);
 
-            // All 32 lanes update their own wavelength knot in 1 parallel Fresnel op!
             float2 nk = nk_table[mat.nk_offset + lane];
             my_thr *= geom_w * fresnel_conductor(ci, nk.x, nk.y);
             ray_dir = normalize(o_loc.x * T + o_loc.y * B + o_loc.z * n_world);
@@ -1008,6 +1403,187 @@ kernel void render_observer0d_spectral(
     if (lane == 0u) {
         out_rays[row_idx] = ray_counter;
     }
+}
+
+// ============================================================================
+// KERNEL: 32-Thread SIMD-Group Cooperative Spectral Observer0D / Multi-Chord Fan
+//   Dispatched as: threadgroups = (cur_samples, n_chords, 1), threadsPerTG = (32, 1, 1)
+//   Coalesced AoS output: out_spectra[(chord_id * cur_samples + sample_local) * bins + b]
+// ============================================================================
+kernel void render_observer0d_spectral(
+    instance_acceleration_structure accel          [[buffer(0)]],
+    constant SpectralParams         &params        [[buffer(1)]],
+    device const InstanceInfo       *instances     [[buffer(2)]],
+    device const MeshInfo           *meshes        [[buffer(3)]],
+    device const packed_float3      *verts_3d      [[buffer(4)]],
+    device const packed_uint3       *tris_3d       [[buffer(5)]],
+    device const packed_float3      *vnorms_3d     [[buffer(6)]],
+    device const packed_uint3       *vnorm_tris    [[buffer(7)]],
+    device const MaterialInfo       *materials     [[buffer(8)]],
+    device const float2             *nk_table      [[buffer(9)]],
+    device const float2             *verts_2d      [[buffer(10)]],
+    device const packed_int3        *tris_2d       [[buffer(11)]],
+    device const packed_int3        *nbrs_2d       [[buffer(12)]],
+    device const uint               *grid_off      [[buffer(13)]],
+    device const int                *grid_tris     [[buffer(14)]],
+    device const float4             *bedge_p01     [[buffer(15)]],
+    device const float4             *bedge_nc      [[buffer(16)]],
+    device const int                *bedge_tri     [[buffer(17)]],
+    device const uint               *bgrid_off     [[buffer(18)]],
+    device const int                *bgrid_edges   [[buffer(19)]],
+    device const LineMeta           *line_meta     [[buffer(20)]],
+    device const float4             *line_rad_sig  [[buffer(21)]],
+    device const float4             *line_vel      [[buffer(22)]],
+    device const float4             *tri_bfield    [[buffer(23)]],
+    device const float              *tri_cont      [[buffer(24)]],
+    device float                    *out_spectra   [[buffer(25)]],
+    device uint                     *out_rays      [[buffer(26)]],
+    device const uchar              *tri_flags     [[buffer(27)]],
+    device const ChordGeom          *chords        [[buffer(28)]],
+    device const float4             *beam_blob     [[buffer(29)]],
+    threadgroup float               *tg_spec       [[threadgroup(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_threadgroup]]
+) {
+    uint sample_local = tgid.x;
+    uint chord_id     = tgid.y;
+    if (sample_local >= params.cur_samples || chord_id >= params.n_chords) return;
+
+    size_t row_idx = size_t(chord_id) * size_t(params.cur_samples) + size_t(sample_local);
+    bool use_shared = (params.bins <= SHARED_SPEC_MAX_BINS);
+    device float *spec_row = out_spectra + row_idx * size_t(params.bins);
+
+    if (use_shared) {
+        for (uint b = lane; b < params.bins; b += 32u) tg_spec[b] = 0.0f;
+    } else {
+        for (uint b = lane; b < params.bins; b += 32u) spec_row[b] = 0.0f;
+    }
+
+    uint sample_id  = params.sample_offset + sample_local;
+    uint chord_seed = (params.seed ^ (chord_id * 2654435761u)) | 1u;
+    uint rng = (sample_id + 1u) * 1664525u ^ (chord_seed * 1013904223u) ^ 0x9e3779b9u;
+    pcg_next(rng);
+
+    ChordGeom cg = chords[chord_id];
+    float3 obs_origin  = cg.origin_rad.xyz;
+    float3 obs_right   = cg.right_cos.xyz;
+    float3 obs_up      = cg.up_type.xyz;
+    float3 obs_forward = cg.fwd_sens.xyz;
+
+    float3 ray_origin, ray_dir;
+    float proj_weight;
+    if (cg.up_type.w >= 0.5f) {
+        float radius  = cg.origin_rad.w;
+        float cos_max = cg.right_cos.w;
+        float4 q4 = sobol4_owen(sample_id, chord_seed);
+        float r_disk = radius * sqrt(q4.x), phi_p = 2.0f * PI_F * q4.y;
+        float cos_t = 1.0f - q4.z * (1.0f - cos_max);
+        float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
+        float phi_d = 2.0f * PI_F * q4.w;
+        float3 ldir = float3(sin_t * cos(phi_d), sin_t * sin(phi_d), cos_t);
+        ray_origin  = obs_origin + (r_disk * cos(phi_p)) * obs_right + (r_disk * sin(phi_p)) * obs_up;
+        ray_dir     = normalize(ldir.x * obs_right + ldir.y * obs_up + ldir.z * obs_forward);
+        proj_weight = cos_t;
+    } else {
+        ray_origin  = obs_origin;
+        ray_dir     = normalize(obs_forward);
+        proj_weight = 1.0f;
+    }
+
+    trace_spectral_ray_coop(
+        ray_origin, ray_dir, proj_weight, rng, row_idx,
+        accel, params, instances, meshes, verts_3d, tris_3d, vnorms_3d, vnorm_tris, materials, nk_table,
+        verts_2d, tris_2d, nbrs_2d, grid_off, grid_tris, bedge_p01, bedge_nc, bedge_tri, bgrid_off, bgrid_edges,
+        line_meta, line_rad_sig, line_vel, tri_bfield, tri_cont, tri_flags, beam_blob,
+        spec_row, out_rays, tg_spec, use_shared, lane
+    );
+}
+
+// ============================================================================
+// KERNEL: 2D Imaging Spectroscopy PinholeCamera (SpectralRadiancePipeline2D)
+//   Dispatched as: threadgroups = (cur_spp, cur_pixels, 1), threadsPerTG = (32, 1, 1)
+//   Reuses reduce_spectra_stats with n_chords = cur_pixels in the same command buffer!
+// ============================================================================
+kernel void render_pinhole_spectral(
+    instance_acceleration_structure accel          [[buffer(0)]],
+    constant SpectralParams         &params        [[buffer(1)]],
+    device const InstanceInfo       *instances     [[buffer(2)]],
+    device const MeshInfo           *meshes        [[buffer(3)]],
+    device const packed_float3      *verts_3d      [[buffer(4)]],
+    device const packed_uint3       *tris_3d       [[buffer(5)]],
+    device const packed_float3      *vnorms_3d     [[buffer(6)]],
+    device const packed_uint3       *vnorm_tris    [[buffer(7)]],
+    device const MaterialInfo       *materials     [[buffer(8)]],
+    device const float2             *nk_table      [[buffer(9)]],
+    device const float2             *verts_2d      [[buffer(10)]],
+    device const packed_int3        *tris_2d       [[buffer(11)]],
+    device const packed_int3        *nbrs_2d       [[buffer(12)]],
+    device const uint               *grid_off      [[buffer(13)]],
+    device const int                *grid_tris     [[buffer(14)]],
+    device const float4             *bedge_p01     [[buffer(15)]],
+    device const float4             *bedge_nc      [[buffer(16)]],
+    device const int                *bedge_tri     [[buffer(17)]],
+    device const uint               *bgrid_off     [[buffer(18)]],
+    device const int                *bgrid_edges   [[buffer(19)]],
+    device const LineMeta           *line_meta     [[buffer(20)]],
+    device const float4             *line_rad_sig  [[buffer(21)]],
+    device const float4             *line_vel      [[buffer(22)]],
+    device const float4             *tri_bfield    [[buffer(23)]],
+    device const float              *tri_cont      [[buffer(24)]],
+    device float                    *out_spectra   [[buffer(25)]],
+    device uint                     *out_rays      [[buffer(26)]],
+    device const uchar              *tri_flags     [[buffer(27)]],
+    device const uint2              *pixel_coords  [[buffer(28)]],
+    device const float4             *beam_blob     [[buffer(29)]],
+    threadgroup float               *tg_spec       [[threadgroup(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_threadgroup]]
+) {
+    uint sample_local = tgid.x;
+    uint px_local     = tgid.y;
+    if (sample_local >= params.cur_samples || px_local >= params.n_chords) return;
+
+    size_t row_idx = size_t(px_local) * size_t(params.cur_samples) + size_t(sample_local);
+    bool use_shared = (params.bins <= SHARED_SPEC_MAX_BINS);
+    device float *spec_row = out_spectra + row_idx * size_t(params.bins);
+
+    if (use_shared) {
+        for (uint b = lane; b < params.bins; b += 32u) tg_spec[b] = 0.0f;
+    } else {
+        for (uint b = lane; b < params.bins; b += 32u) spec_row[b] = 0.0f;
+    }
+
+    uint2 px = pixel_coords[px_local];
+    uint sample_id = params.sample_offset + sample_local;
+    uint px_seed = (px.x * 1973u + px.y * 9277u + params.seed * 26699u + 7919u) | 1u;
+    uint rng = (sample_id + 1u) * 1664525u ^ (px_seed * 1013904223u) ^ 0x9e3779b9u;
+    pcg_next(rng);
+
+    float3 cam_origin  = params.cam_origin_sx.xyz;
+    float  start_x     = params.cam_origin_sx.w;
+    float3 cam_right   = params.cam_right_sy.xyz;
+    float  start_y     = params.cam_right_sy.w;
+    float3 cam_up      = params.cam_up_delta.xyz;
+    float  delta       = params.cam_up_delta.w;
+    float3 cam_forward = params.cam_fwd_sens.xyz;
+
+    float2 q2 = sobol2_owen(sample_id, px_seed);
+    float pixel_x = start_x - delta * (float(px.x) + 0.5f);
+    float pixel_y = start_y - delta * (float(px.y) + 0.5f);
+    float dx = (q2.x - 0.5f) * delta + pixel_x;
+    float dy = (q2.y - 0.5f) * delta + pixel_y;
+    float inv_len = rsqrt(dx * dx + dy * dy + 1.0f);
+    float dz = inv_len;
+    float3 local_dir = float3(dx * inv_len, dy * inv_len, dz);
+    float3 ray_dir = normalize(local_dir.x * cam_right + local_dir.y * cam_up + local_dir.z * cam_forward);
+
+    trace_spectral_ray_coop(
+        cam_origin, ray_dir, dz, rng, row_idx,
+        accel, params, instances, meshes, verts_3d, tris_3d, vnorms_3d, vnorm_tris, materials, nk_table,
+        verts_2d, tris_2d, nbrs_2d, grid_off, grid_tris, bedge_p01, bedge_nc, bedge_tri, bgrid_off, bgrid_edges,
+        line_meta, line_rad_sig, line_vel, tri_bfield, tri_cont, tri_flags, beam_blob,
+        spec_row, out_rays, tg_spec, use_shared, lane
+    );
 }
 
 // ============================================================================

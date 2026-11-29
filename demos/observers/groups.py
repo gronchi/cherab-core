@@ -25,6 +25,7 @@ from raysect.core.math import Point3D, Vector3D, rotate_z, rotate_basis, transla
 from raysect.optical import World
 from raysect.optical.observer import SpectralRadiancePipeline0D, FibreOptic
 
+from cherab.core.gpu import MetalEngine, is_metal_available
 from cherab.core.model import ExcitationLine, RecombinationLine
 from cherab.core.atomic import Line, hydrogen
 from cherab.openadas import OpenADAS
@@ -74,6 +75,8 @@ group.pixel_samples = 5000
 group.min_wavelength = 655.5
 group.max_wavelength = 656.9
 group.spectral_bins = 256
+if is_metal_available():
+    group.render_engine = MetalEngine()
 
 # Observe.
 print('Observing plasma...')

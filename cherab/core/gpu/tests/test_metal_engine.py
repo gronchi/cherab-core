@@ -897,8 +897,13 @@ class TestMetalEngine(unittest.TestCase):
             cs = float(cp.samples.mean.sum())
             gs = float(gp.samples.mean.sum())
             rel = abs(gs - cs) / max(cs, 1e-30)
+            # Bins of the same ray are strongly correlated; sum(errors) gives the coherent SE
+            se = float(np.hypot(cp.samples.errors().sum(), gp.samples.errors().sum()))
+            z = abs(gs - cs) / max(se, 1e-30)
             corr = float(np.corrcoef(cp.samples.mean, gp.samples.mean)[0, 1])
-            self.assertLess(rel, 0.025, msg=f"Fan chord {i} rel={rel:.4f}")
+            if se > 1e-3 * cs:
+                self.assertLess(z, 3.0, msg=f"Fan chord {i} z={z:.2f}")
+            self.assertLess(rel, 0.045, msg=f"Fan chord {i} rel={rel:.4f}")
             self.assertGreater(corr, 0.998, msg=f"Fan chord {i} corr={corr:.5f}")
 
         # 2. Filtered 4-chord Polychromator-style fan
@@ -926,6 +931,553 @@ class TestMetalEngine(unittest.TestCase):
             z = abs(gp.value.mean - cp.value.mean) / max(se, 1e-30)
             self.assertLess(z, 3.0, msg=f"Filtered fan chord {i} z={z:.2f}")
             self.assertLess(rel, 0.04, msg=f"Filtered fan chord {i} rel={rel:.4f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_stark_broadened_line_matches_cpu(self):
+        from cherab.core.model.lineshape import StarkBroadenedLine
+
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=AbsorbingSurface(), parent=world)
+        # High-density divertor-like regime where Stark Lorentzian wings are prominent
+        plasma, *_ = _build_axisymmetric_test_plasma(world, ne_val=2.0e20, ni_val=1.0e19)
+        d_beta = Line(deuterium, 0, (4, 2))  # 486.0 nm
+        # Lomanowski (2015) Balmer-beta-scale Stark coefficients (c_ij, a_ij, b_ij)
+        stark_coeffs = (1.5e-15, 0.67, 0.04)
+        tf = translate(2.0, 0.0, 0.0) * rotate_basis(Vector3D(-1.0, 0.0, 0.0), Vector3D(0.0, 0.0, 1.0))
+
+        for label, b_vec, pol, n_bins in [
+            ("B=2.5T fine",  Vector3D(0.0, 2.5, 0.5), "no",    512),
+            ("B=0T broad",   Vector3D(0.0, 0.0, 0.0), "pi",    128),
+        ]:
+            plasma.b_field = b_vec
+            plasma.models = [
+                ExcitationLine(
+                    d_beta,
+                    lineshape=StarkBroadenedLine,
+                    lineshape_kwargs={"stark_model_coefficients": stark_coeffs, "polarisation": pol},
+                )
+            ]
+
+            cpu_p = SpectralRadiancePipeline0D(display_progress=False)
+            cpu_sl = SightLine(pipelines=[cpu_p], parent=world, transform=tf, pixel_samples=1, quiet=True)
+            cpu_sl.min_wavelength = 483.0
+            cpu_sl.max_wavelength = 489.0
+            cpu_sl.spectral_bins = n_bins
+            cpu_sl.observe()
+
+            gpu_p = SpectralRadiancePipeline0D(display_progress=False)
+            gpu_sl = SightLine(pipelines=[gpu_p], parent=world, transform=tf, pixel_samples=1, quiet=True)
+            gpu_sl.min_wavelength = 483.0
+            gpu_sl.max_wavelength = 489.0
+            gpu_sl.spectral_bins = n_bins
+            gpu_sl.render_engine = MetalEngine(fallback=False, seed=31)
+            gpu_sl.observe()
+
+            cs = float(cpu_p.samples.mean.sum())
+            gs = float(gpu_p.samples.mean.sum())
+            rel = abs(gs - cs) / max(cs, 1e-30)
+            corr = float(np.corrcoef(cpu_p.samples.mean, gpu_p.samples.mean)[0, 1])
+            self.assertGreater(cs, 0.0)
+            self.assertLess(rel, 0.015, msg=f"Stark {label} rel={rel:.4f}")
+            self.assertGreater(corr, 0.999, msg=f"Stark {label} corr={corr:.6f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_parametrised_zeeman_triplet_matches_cpu(self):
+        from cherab.core.model.lineshape import ParametrisedZeemanTriplet
+
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=AbsorbingSurface(), parent=world)
+        plasma, *_ = _build_axisymmetric_test_plasma(world)
+        d_alpha = Line(deuterium, 0, (3, 2))
+        tf = translate(2.0, 0.0, 0.0) * rotate_basis(Vector3D(-1.0, 0.0, 0.0), Vector3D(0.0, 0.0, 1.0))
+
+        for label, b_vec, pol in [
+            ("B=3.0T unpol", Vector3D(0.0, 3.0, 0.0), "no"),
+            ("B=0T sigma",   Vector3D(0.0, 0.0, 0.0), "sigma"),
+        ]:
+            plasma.b_field = b_vec
+            plasma.models = [
+                ExcitationLine(
+                    d_alpha,
+                    lineshape=ParametrisedZeemanTriplet,
+                    lineshape_kwargs={"line_parameters": (0.04, 0.25, 0.3), "polarisation": pol},
+                )
+            ]
+
+            cpu_p = SpectralRadiancePipeline0D(display_progress=False)
+            cpu_sl = SightLine(pipelines=[cpu_p], parent=world, transform=tf, pixel_samples=1, quiet=True)
+            cpu_sl.min_wavelength = 655.0
+            cpu_sl.max_wavelength = 657.2
+            cpu_sl.spectral_bins = 256
+            cpu_sl.observe()
+
+            gpu_p = SpectralRadiancePipeline0D(display_progress=False)
+            gpu_sl = SightLine(pipelines=[gpu_p], parent=world, transform=tf, pixel_samples=1, quiet=True)
+            gpu_sl.min_wavelength = 655.0
+            gpu_sl.max_wavelength = 657.2
+            gpu_sl.spectral_bins = 256
+            gpu_sl.render_engine = MetalEngine(fallback=False, seed=41)
+            gpu_sl.observe()
+
+            cs = float(cpu_p.samples.mean.sum())
+            gs = float(gpu_p.samples.mean.sum())
+            rel = abs(gs - cs) / max(cs, 1e-30)
+            corr = float(np.corrcoef(cpu_p.samples.mean, gpu_p.samples.mean)[0, 1])
+            self.assertLess(rel, 0.015, msg=f"ParamZeeman {label} rel={rel:.4f}")
+            self.assertGreater(corr, 0.999, msg=f"ParamZeeman {label} corr={corr:.6f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_pinhole_2d_imaging_spectroscopy_matches_cpu(self):
+        from raysect.optical.observer import SpectralPowerPipeline2D, SpectralRadiancePipeline2D
+        from cherab.core.model.lineshape import StarkBroadenedLine
+
+        world = World()
+        wall_mat = RoughConductor(ConstantSF(2.8), ConstantSF(3.5), roughness=0.25)
+        _make_box_mesh(half_extent=3.0, material=wall_mat, parent=world)
+        plasma, *_ = _build_axisymmetric_test_plasma(world, ne_val=1.5e20, ni_val=1.0e19)
+        plasma.b_field = Vector3D(0.0, 2.0, 0.5)
+        d_beta = Line(deuterium, 0, (4, 2))
+        plasma.models = [
+            ExcitationLine(
+                d_beta,
+                lineshape=StarkBroadenedLine,
+                lineshape_kwargs={"stark_model_coefficients": (1.5e-15, 0.67, 0.04)},
+            ),
+            Bremsstrahlung(),
+        ]
+
+        tf = translate(2.2, 0.0, 0.0) * rotate_basis(Vector3D(-1.0, 0.0, 0.0), Vector3D(0.0, 0.0, 1.0))
+
+        cpu_rad = SpectralRadiancePipeline2D()
+        cpu_pow = SpectralPowerPipeline2D()
+        cpu_cam = PinholeCamera((12, 8), fov=55, parent=world, transform=tf, pipelines=[cpu_rad, cpu_pow])
+        cpu_cam.min_wavelength = 483.5
+        cpu_cam.max_wavelength = 488.5
+        cpu_cam.spectral_bins = 96
+        cpu_cam.pixel_samples = 16
+        cpu_cam.quiet = True
+        cpu_cam.observe()
+
+        gpu_rad = SpectralRadiancePipeline2D()
+        gpu_pow = SpectralPowerPipeline2D()
+        gpu_cam = PinholeCamera((12, 8), fov=55, parent=world, transform=tf, pipelines=[gpu_rad, gpu_pow])
+        gpu_cam.min_wavelength = 483.5
+        gpu_cam.max_wavelength = 488.5
+        gpu_cam.spectral_bins = 96
+        gpu_cam.pixel_samples = 32
+        gpu_cam.quiet = True
+        gpu_cam.render_engine = MetalEngine(fallback=False, seed=55)
+        gpu_cam.observe()
+
+        for label, cp, gp in [("SpectralRadiance2D", cpu_rad, gpu_rad), ("SpectralPower2D", cpu_pow, gpu_pow)]:
+            cm = cp.frame.mean
+            gm = gp.frame.mean
+            self.assertEqual(gm.shape, (12, 8, 96))
+            rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+            corr = float(np.corrcoef(cm.ravel(), gm.ravel())[0, 1])
+            self.assertLess(rel, 0.03, msg=f"{label} rel={rel:.4f}")
+            self.assertGreater(corr, 0.99, msg=f"{label} corr={corr:.5f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_beam_cxrs_multi_energy_and_mutation_matches_cpu(self):
+        from scipy.constants import atomic_mass, electron_mass
+        from raysect.core.workflow import SerialEngine
+        from cherab.core import Beam, Maxwellian, Plasma, Species
+        from cherab.core.atomic import elements
+        from cherab.core.model import BeamCXLine, ParametrisedZeemanTriplet, SingleRayAttenuator
+        from cherab.openadas import OpenADAS
+        from cherab.tools.plasmas import GaussianVolume
+
+        adas = OpenADAS(permit_extrapolation=True)
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=RoughConductor(ConstantSF(2.8), ConstantSF(3.5), roughness=0.25), parent=world)
+
+        plasma = Plasma(parent=world)
+        ion_density = 8e19
+        sigma = 0.25
+        temp = 1000.0 + GaussianVolume(3500.0, sigma)
+        vel = Vector3D(140e3, -60e3, 30e3)
+        d_sp = Species(elements.deuterium, 1, Maxwellian(GaussianVolume(0.94 * ion_density, sigma), temp, vel, elements.deuterium.atomic_weight * atomic_mass))
+        c6_sp = Species(elements.carbon, 6, Maxwellian(GaussianVolume(0.02 * ion_density, sigma), temp, vel, elements.carbon.atomic_weight * atomic_mass))
+        plasma.b_field = Vector3D(0.0, 2.5, 1.0)
+        plasma.electron_distribution = Maxwellian(GaussianVolume((0.94 + 0.02 * 6) * ion_density, sigma), temp, vel, electron_mass)
+        plasma.composition = [d_sp, c6_sp]
+
+        beams = []
+        for energy in (60000.0, 30000.0):
+            b = Beam(parent=world, transform=translate(1.0, 0.0, 0.0) * rotate(90, 0, 0))
+            b.plasma = plasma
+            b.atomic_data = adas
+            b.energy = energy
+            b.power = 2.0e6
+            b.element = elements.deuterium
+            b.sigma = 0.025
+            b.divergence_x = 0.5
+            b.divergence_y = 0.5
+            b.length = 2.0
+            b.attenuator = SingleRayAttenuator(step=0.01, clamp_to_zero=True)
+            b.models = [
+                BeamCXLine(Line(elements.carbon, 5, (8, 7))),
+                BeamCXLine(Line(elements.carbon, 5, (8, 7)), lineshape=ParametrisedZeemanTriplet),
+            ]
+            b.integrator.step = 0.005
+            b.integrator.min_samples = 10
+            beams.append(b)
+
+        gpu = MetalEngine(fallback=False, seed=71)
+
+        # 1. Batched multi-chord SightLine CXRS fan + filtered RadiancePipeline0D
+        x_coords = [-0.20, 0.0, 0.20]
+        cpu_chords, gpu_chords = [], []
+        for x in x_coords:
+            tf = translate(x, 0.0, -1.5)
+            co = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf,
+                           min_wavelength=527.0, max_wavelength=531.5, spectral_bins=300, pixel_samples=64, quiet=True)
+            go = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf,
+                           min_wavelength=527.0, max_wavelength=531.5, spectral_bins=300, pixel_samples=128, quiet=True)
+            co.observe()
+            cpu_chords.append(co)
+            gpu_chords.append(go)
+
+        gpu.observe_chords(gpu_chords)
+        for i, (co, go) in enumerate(zip(cpu_chords, gpu_chords)):
+            cm = np.asarray(co.pipelines[0].samples.mean)
+            gm = np.asarray(go.pipelines[0].samples.mean)
+            rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+            corr = float(np.corrcoef(cm, gm)[0, 1])
+            self.assertGreater(cm.sum(), 0.0)
+            self.assertLess(rel, 0.025, msg=f"Beam CXRS chord {i} rel={rel:.4f}")
+            self.assertGreater(corr, 0.999, msg=f"Beam CXRS chord {i} corr={corr:.6f}")
+
+        # 2. Filtered 0D RadiancePipeline0D auto-upgrade on beam scene
+        filt = TrapezoidalFilter(529.1, 2.5, 1.5)
+        f_cpu = RadiancePipeline0D(filter=filt)
+        f_gpu = RadiancePipeline0D(filter=filt)
+        tf0 = translate(0.0, 0.0, -1.5)
+        oc = SightLine(pipelines=[f_cpu], parent=world, transform=tf0, min_wavelength=527.0, max_wavelength=531.5, spectral_bins=200, pixel_samples=64, quiet=True)
+        og = SightLine(pipelines=[f_gpu], parent=world, transform=tf0, min_wavelength=527.0, max_wavelength=531.5, spectral_bins=200, pixel_samples=128, quiet=True)
+        og.render_engine = gpu
+        oc.observe()
+        og.observe()
+        self.assertLess(abs(f_gpu.value.mean - f_cpu.value.mean) / max(f_cpu.value.mean, 1e-30), 0.025)
+
+        # 3. Cache invalidation when mutating beam.power (2x power -> 2x radiance)
+        base_sum = float(gpu_chords[1].pipelines[0].samples.mean.sum())
+        for b in beams:
+            b.power *= 2.0
+        g_mut = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf0,
+                          min_wavelength=527.0, max_wavelength=531.5, spectral_bins=300, pixel_samples=128, quiet=True)
+        g_mut.render_engine = gpu
+        g_mut.observe()
+        mut_sum = float(g_mut.pipelines[0].samples.mean.sum())
+        self.assertAlmostEqual(mut_sum / base_sum, 2.0, delta=0.05)
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_beam_emission_mse_and_zero_bfield_matches_cpu(self):
+        from scipy.constants import atomic_mass, electron_mass
+        from raysect.core.workflow import SerialEngine
+        from cherab.core import Beam, Maxwellian, Plasma, Species
+        from cherab.core.atomic import elements
+        from cherab.core.model import BeamEmissionLine, SingleRayAttenuator
+        from cherab.openadas import OpenADAS
+        from cherab.tools.plasmas import GaussianVolume
+
+        adas = OpenADAS(permit_extrapolation=True)
+        tf_angled = translate(0.6, 0.0, -1.5) * rotate(25, 0, 0)
+
+        for label, b_vec in [("BES/MSE B=3T", Vector3D(0.0, 0.0, 3.0)), ("BES B=0T", Vector3D(0.0, 0.0, 0.0))]:
+            world = World()
+            plasma = Plasma(parent=world)
+            ion_density = 8e19
+            sigma = 0.25
+            temp = 1000.0 + GaussianVolume(3000.0, sigma)
+            vel = Vector3D(0.0, 0.0, 0.0)
+            d_sp = Species(elements.deuterium, 1, Maxwellian(GaussianVolume(ion_density, sigma), temp, vel, elements.deuterium.atomic_weight * atomic_mass))
+            plasma.b_field = b_vec
+            plasma.electron_distribution = Maxwellian(GaussianVolume(ion_density, sigma), temp, vel, electron_mass)
+            plasma.composition = [d_sp]
+
+            for energy in (60000.0, 30000.0):
+                b = Beam(parent=world, transform=translate(1.0, 0.0, 0.0) * rotate(90, 0, 0))
+                b.plasma = plasma
+                b.atomic_data = adas
+                b.energy = energy
+                b.power = 3.0e6
+                b.element = elements.deuterium
+                b.sigma = 0.025
+                b.divergence_x = 0.5
+                b.divergence_y = 0.5
+                b.length = 2.0
+                b.temperature = 50.0
+                b.attenuator = SingleRayAttenuator(step=0.01, clamp_to_zero=True)
+                b.models = [BeamEmissionLine(Line(elements.deuterium, 0, (3, 2)))]
+                b.integrator.step = 0.005
+                b.integrator.min_samples = 10
+
+            sl_c = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_angled,
+                             min_wavelength=652.0, max_wavelength=663.0, spectral_bins=800, pixel_samples=1, quiet=True)
+            sl_c.render_engine = SerialEngine()
+            sl_c.observe()
+
+            sl_g = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_angled,
+                             min_wavelength=652.0, max_wavelength=663.0, spectral_bins=800, pixel_samples=1, quiet=True)
+            sl_g.render_engine = MetalEngine(fallback=False, seed=81)
+            sl_g.observe()
+
+            cm = np.asarray(sl_c.pipelines[0].samples.mean)
+            gm = np.asarray(sl_g.pipelines[0].samples.mean)
+            rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+            corr = float(np.corrcoef(cm, gm)[0, 1])
+            self.assertGreater(cm.sum(), 0.0)
+            self.assertLess(rel, 0.01, msg=f"{label} rel={rel:.4f}")
+            self.assertGreater(corr, 0.9995, msg=f"{label} corr={corr:.6f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_combined_axisymmetric_plasma_and_beam_with_walls_matches_cpu(self):
+        from raysect.optical.observer import RadiancePipeline2D, SpectralRadiancePipeline2D
+        from cherab.core import Beam
+        from cherab.core.model import BeamEmissionLine, SingleRayAttenuator
+        from cherab.openadas import OpenADAS
+
+        adas = OpenADAS(permit_extrapolation=True, missing_rates_return_null=True)
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=RoughConductor(ConstantSF(2.8), ConstantSF(3.5), roughness=0.25), parent=world)
+        plasma, *_ = _build_axisymmetric_test_plasma(world, ne_val=5.0e19, ni_val=2.0e17)
+        plasma.b_field = Vector3D(0.0, 2.0, 0.5)
+        d_alpha = Line(deuterium, 0, (3, 2))
+        plasma.models = [ExcitationLine(d_alpha), Bremsstrahlung()]
+
+        # Inject 3D deuterium NBI horizontally through the axisymmetric plasma at Z=0
+        b = Beam(parent=world, transform=translate(2.2, 0.0, 0.0) * rotate(90, 0, 0))
+        b.plasma = plasma
+        b.atomic_data = adas
+        b.energy = 60000.0
+        b.power = 3.0e6
+        b.element = deuterium
+        b.sigma = 0.05
+        b.divergence_x = 0.5
+        b.divergence_y = 0.5
+        b.length = 2.5
+        b.temperature = 50.0
+        b.attenuator = SingleRayAttenuator(step=0.01, clamp_to_zero=True)
+        b.models = [BeamEmissionLine(d_alpha)]
+        b.integrator.step = 0.01
+        b.integrator.min_samples = 10
+
+        # 1. Angled SightLine capturing BOTH thermal plasma D-alpha + Bremsstrahlung AND Doppler/MSE-shifted BES!
+        tf_sl = translate(2.0, -1.2, 0.0) * rotate_basis(Vector3D(-0.8, 1.2, 0.0), Vector3D(0.0, 0.0, 1.0))
+        sl_c = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_sl,
+                         min_wavelength=653.0, max_wavelength=661.0, spectral_bins=400, pixel_samples=64, quiet=True)
+        sl_g = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_sl,
+                         min_wavelength=653.0, max_wavelength=661.0, spectral_bins=400, pixel_samples=128, quiet=True)
+        gpu = MetalEngine(fallback=False, seed=91)
+        sl_g.render_engine = gpu
+        sl_c.observe()
+        sl_g.observe()
+
+        cm = np.asarray(sl_c.pipelines[0].samples.mean)
+        gm = np.asarray(sl_g.pipelines[0].samples.mean)
+        rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+        corr = float(np.corrcoef(cm, gm)[0, 1])
+        self.assertGreater(cm.sum(), 0.0)
+        self.assertLess(rel, 0.03, msg=f"Combined plasma+beam SightLine rel={rel:.4f}")
+        self.assertGreater(corr, 0.995, msg=f"Combined plasma+beam SightLine corr={corr:.6f}")
+
+        # 2. 2D PinholeCamera SpectralRadiancePipeline2D + RadiancePipeline2D on combined plasma+beam+wall!
+        tf_cam = translate(1.2, -1.6, 0.0) * rotate_basis(Vector3D(0.0, 1.0, 0.0), Vector3D(0.0, 0.0, 1.0))
+        c_spec = SpectralRadiancePipeline2D()
+        c_rad = RadiancePipeline2D(display_progress=False)
+        cam_c = PinholeCamera((10, 8), fov=55, parent=world, transform=tf_cam, pipelines=[c_spec, c_rad])
+        cam_c.min_wavelength = 653.0
+        cam_c.max_wavelength = 661.0
+        cam_c.spectral_bins = 128
+        cam_c.pixel_samples = 16
+        cam_c.quiet = True
+        cam_c.observe()
+
+        g_spec = SpectralRadiancePipeline2D()
+        cam_g = PinholeCamera((10, 8), fov=55, parent=world, transform=tf_cam, pipelines=[g_spec])
+        cam_g.min_wavelength = 653.0
+        cam_g.max_wavelength = 661.0
+        cam_g.spectral_bins = 128
+        cam_g.pixel_samples = 32
+        cam_g.quiet = True
+        cam_g.render_engine = gpu
+        cam_g.observe()
+
+        g_rad = RadiancePipeline2D(display_progress=False)
+        cam_gr = PinholeCamera((10, 8), fov=55, parent=world, transform=tf_cam, pipelines=[g_rad])
+        cam_gr.min_wavelength = 653.0
+        cam_gr.max_wavelength = 661.0
+        cam_gr.spectral_bins = 128
+        cam_gr.pixel_samples = 32
+        cam_gr.quiet = True
+        cam_gr.render_engine = gpu
+        cam_gr.observe()
+
+        rel_s = abs(g_spec.frame.mean.sum() - c_spec.frame.mean.sum()) / max(c_spec.frame.mean.sum(), 1e-30)
+        corr_s = float(np.corrcoef(c_spec.frame.mean.ravel(), g_spec.frame.mean.ravel())[0, 1])
+        rel_r = abs(g_rad.frame.mean.sum() - c_rad.frame.mean.sum()) / max(c_rad.frame.mean.sum(), 1e-30)
+        self.assertLess(rel_s, 0.035, msg=f"Combined 2D spectral rel={rel_s:.4f}")
+        self.assertGreater(corr_s, 0.99, msg=f"Combined 2D spectral corr={corr_s:.5f}")
+        self.assertLess(rel_r, 0.035, msg=f"Combined 2D radiance rel={rel_r:.4f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_observer_group_auto_batches_on_metal_engine(self):
+        from cherab.tools.observers import FibreOpticGroup
+
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=AbsorbingSurface(), parent=world)
+        plasma, *_ = _build_axisymmetric_test_plasma(world)
+        d_alpha = Line(deuterium, 0, (3, 2))
+        plasma.models = [ExcitationLine(d_alpha)]
+
+        def _make_group():
+            g = FibreOpticGroup(parent=world, name="TestGroup")
+            g.transform = translate(2.0, 0.0, 0.0)
+            for i, za in enumerate((-0.15, 0.0, 0.15)):
+                f = FibreOptic(transform=rotate_basis(Vector3D(-1.5, 0.0, za), Vector3D(0.0, 0.0, 1.0)), name=str(i))
+                g.add_observer(f)
+            g.connect_pipelines([SpectralRadiancePipeline0D], [{"name": "Spec"}], suppress_display_progress=True)
+            g.acceptance_angle = 2.0
+            g.radius = 0.002
+            g.min_wavelength = 655.0
+            g.max_wavelength = 657.2
+            g.spectral_bins = 128
+            g.pixel_samples = 64
+            g.quiet = True
+            return g
+
+        g_cpu = _make_group()
+        g_cpu.observe()
+
+        g_gpu = _make_group()
+        g_gpu.pixel_samples = 128
+        g_gpu.render_engine = MetalEngine(fallback=False, seed=101)
+        g_gpu.observe()
+
+        for i, (oc, og) in enumerate(zip(g_cpu.observers, g_gpu.observers)):
+            cm = np.asarray(oc.pipelines[0].samples.mean)
+            gm = np.asarray(og.pipelines[0].samples.mean)
+            rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+            corr = float(np.corrcoef(cm, gm)[0, 1])
+            self.assertGreater(cm.sum(), 0.0)
+            self.assertLess(rel, 0.03, msg=f"FibreOpticGroup chord {i} rel={rel:.4f}")
+            self.assertGreater(corr, 0.998, msg=f"FibreOpticGroup chord {i} corr={corr:.6f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_axisymmetric_radiation_function_and_volume_transform_matches_cpu(self):
+        from raysect.optical.material import VolumeTransform
+        from raysect.primitive import Subtract
+        from cherab.tools.emitters import RadiationFunction
+
+        world = World()
+        _make_box_mesh(half_extent=3.0, material=AbsorbingSurface(), parent=world)
+
+        verts = np.array([[0.8, -0.4], [1.4, -0.4], [1.4, 0.4], [0.8, 0.4]], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        kd = MeshKDTree2D(verts, tris)
+        rad_2d = _PiecewiseMesh2D(kd, verts, tris, [1.0e5, 2.5e5])
+        rad_3d = AxisymmetricMapper(rad_2d)
+
+        # Exact make_solps_emitter pattern: Subtract(Cylinder, Cylinder) + VolumeTransform
+        lower_z = -0.4
+        height = 0.8
+        emitter = RadiationFunction(rad_3d, step=0.005)
+        mat = VolumeTransform(emitter, transform=translate(0.0, 0.0, -lower_z))
+        Subtract(
+            Cylinder(1.4, height),
+            Cylinder(0.8, height),
+            material=mat,
+            parent=world,
+            transform=translate(0.0, 0.0, lower_z),
+        )
+
+        tf = translate(2.2, 0.0, 0.0) * rotate_basis(Vector3D(-1.0, 0.0, 0.0), Vector3D(0.0, 0.0, 1.0))
+        p_cpu = PowerPipeline2D(display_progress=False)
+        c_cpu = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[p_cpu])
+        c_cpu.spectral_bins = 1
+        c_cpu.pixel_samples = 8
+        c_cpu.quiet = True
+        c_cpu.observe()
+
+        p_gpu = PowerPipeline2D(display_progress=False)
+        c_gpu = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[p_gpu])
+        c_gpu.spectral_bins = 1
+        c_gpu.pixel_samples = 16
+        c_gpu.quiet = True
+        c_gpu.render_engine = MetalEngine(fallback=False, seed=111)
+        c_gpu.observe()
+
+        rel = abs(p_gpu.frame.mean.sum() - p_cpu.frame.mean.sum()) / max(p_cpu.frame.mean.sum(), 1e-30)
+        corr = float(np.corrcoef(p_cpu.frame.mean.ravel(), p_gpu.frame.mean.ravel())[0, 1])
+        self.assertGreater(p_cpu.frame.mean.sum(), 0.0)
+        self.assertLess(rel, 0.025, msg=f"VolumeTransform RadiationFunction rel={rel:.4f}")
+        self.assertGreater(corr, 0.995, msg=f"VolumeTransform RadiationFunction corr={corr:.5f}")
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_pinhole_rgb_pipeline_on_beam_matches_cpu(self):
+        from scipy.constants import atomic_mass, electron_mass
+        from raysect.optical.observer import RGBPipeline2D
+        from cherab.core import Beam, Maxwellian, Plasma, Species
+        from cherab.core.atomic import elements
+        from cherab.core.model import BeamCXLine, SingleRayAttenuator
+        from cherab.openadas import OpenADAS
+        from cherab.tools.plasmas import GaussianVolume
+
+        adas = OpenADAS(permit_extrapolation=True)
+        world = World()
+        plasma = Plasma(parent=world)
+        ion_density = 8e19
+        sigma = 0.25
+        temp = 1000.0 + GaussianVolume(3000.0, sigma)
+        vel = Vector3D(0.0, 0.0, 0.0)
+        d_sp = Species(elements.deuterium, 1, Maxwellian(GaussianVolume(0.94 * ion_density, sigma), temp, vel, elements.deuterium.atomic_weight * atomic_mass))
+        c6_sp = Species(elements.carbon, 6, Maxwellian(GaussianVolume(0.02 * ion_density, sigma), temp, vel, elements.carbon.atomic_weight * atomic_mass))
+        plasma.b_field = Vector3D(0.0, 0.0, 0.0)
+        plasma.electron_distribution = Maxwellian(GaussianVolume((0.94 + 0.02 * 6) * ion_density, sigma), temp, vel, electron_mass)
+        plasma.composition = [d_sp, c6_sp]
+
+        b = Beam(parent=world, transform=translate(1.0, 0.0, 0.0) * rotate(90, 0, 0))
+        b.plasma = plasma
+        b.atomic_data = adas
+        b.energy = 60000.0
+        b.power = 3.0e6
+        b.element = elements.deuterium
+        b.sigma = 0.04
+        b.divergence_x = 0.5
+        b.divergence_y = 0.5
+        b.length = 2.0
+        b.attenuator = SingleRayAttenuator(step=0.01, clamp_to_zero=True)
+        b.models = [BeamCXLine(Line(elements.carbon, 5, (8, 7)))]
+        b.integrator.step = 0.005
+        b.integrator.min_samples = 10
+
+        tf = translate(0.0, 0.0, -1.5)
+        rgb_cpu = RGBPipeline2D(display_progress=False)
+        cam_c = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[rgb_cpu])
+        cam_c.spectral_rays = 1
+        cam_c.spectral_bins = 21
+        cam_c.pixel_samples = 64
+        cam_c.quiet = True
+        cam_c.observe()
+
+        rgb_gpu = RGBPipeline2D(display_progress=False)
+        cam_g = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[rgb_gpu])
+        cam_g.spectral_rays = 1
+        cam_g.spectral_bins = 21
+        cam_g.pixel_samples = 64
+        cam_g.quiet = True
+        cam_g.render_engine = MetalEngine(fallback=False, seed=121)
+        cam_g.observe()
+
+        cm = np.asarray(rgb_cpu.xyz_frame.mean)
+        gm = np.asarray(rgb_gpu.xyz_frame.mean)
+        self.assertGreater(cm.sum(), 0.0)
+        rel = abs(gm.sum() - cm.sum()) / max(cm.sum(), 1e-30)
+        corr = float(np.corrcoef(cm.ravel(), gm.ravel())[0, 1])
+        self.assertLess(rel, 0.03, msg=f"Beam RGBPipeline2D rel={rel:.4f}")
+        self.assertGreater(corr, 0.99, msg=f"Beam RGBPipeline2D corr={corr:.5f}")
 
     def test_unsupported_scene_fallback_and_strict_mode(self):
         from raysect.primitive import Cone

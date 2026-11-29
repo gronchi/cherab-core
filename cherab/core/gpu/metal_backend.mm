@@ -120,13 +120,23 @@ struct SpectralParams {
     simd_float4 w2p_row0;
     simd_float4 w2p_row1;
     simd_float4 w2p_row2;
+
+    uint32_t    n_beams;
+    uint32_t    pad_b0;
+    uint32_t    pad_b1;
+    uint32_t    pad_b2;
+
+    simd_float4 cam_origin_sx;
+    simd_float4 cam_right_sy;
+    simd_float4 cam_up_delta;
+    simd_float4 cam_fwd_sens;
 };
 
 struct LineMeta {
     float    wavelength;
     uint32_t lineshape_type;
     uint32_t zeeman_pol;
-    uint32_t pad;
+    float    alpha;
 };
 
 struct OpticalParams {
@@ -209,6 +219,7 @@ struct MetalSceneHandle {
     id<MTLComputePipelineState>  pso_obs0d_mono = nil;
     id<MTLComputePipelineState>  pso_obs0d_multi = nil;
     id<MTLComputePipelineState>  pso_obs0d_spectral = nil;
+    id<MTLComputePipelineState>  pso_pinhole_spectral = nil;
     id<MTLComputePipelineState>  pso_reduce_spectra = nil;
     id<MTLComputePipelineState>  pso_reduce_spectra_filtered = nil;
     id<MTLComputePipelineState>  pso_pinhole_optical_mono = nil;
@@ -258,9 +269,11 @@ struct MetalSceneHandle {
     id<MTLBuffer> buf_tri_bfield   = nil;
     id<MTLBuffer> buf_tri_cont     = nil;
     id<MTLBuffer> buf_tri_flags    = nil;
+    id<MTLBuffer> buf_beam_blob    = nil;
     uint32_t      spec_n_lines     = 0;
     uint32_t      spec_has_cont    = 0;
     uint32_t      spec_has_bfield  = 0;
+    uint32_t      spec_n_beams     = 0;
 
     // Phase 3 general optical / dispersive RGB buffers
     id<MTLBuffer> buf_opt_materials   = nil;
@@ -1129,10 +1142,11 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
     PyObject *nk_offsets_obj = nullptr;
     PyObject *nk_table_obj = nullptr;
     PyObject *spec_dict = nullptr;
+    PyObject *beam_dict = Py_None;
 
     if (!PyArg_ParseTuple(
-            args, "OsOOO",
-            &capsule, &spectral_shader_src, &nk_offsets_obj, &nk_table_obj, &spec_dict)) {
+            args, "OsOOO|O",
+            &capsule, &spectral_shader_src, &nk_offsets_obj, &nk_table_obj, &spec_dict, &beam_dict)) {
         return nullptr;
     }
 
@@ -1155,6 +1169,11 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
             std::string pso_err;
             h->pso_obs0d_spectral = compile_pso(h->device, lib, "render_observer0d_spectral", pso_err);
             if (!h->pso_obs0d_spectral) {
+                PyErr_SetString(PyExc_RuntimeError, pso_err.c_str());
+                return nullptr;
+            }
+            h->pso_pinhole_spectral = compile_pso(h->device, lib, "render_pinhole_spectral", pso_err);
+            if (!h->pso_pinhole_spectral) {
                 PyErr_SetString(PyExc_RuntimeError, pso_err.c_str());
                 return nullptr;
             }
@@ -1202,11 +1221,12 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
             h->spec_has_cont   = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(spec_dict, "has_continuum"));
             h->spec_has_bfield = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(spec_dict, "has_bfield"));
 
-            PyArrayObject *lwl  = as_contig(PyDict_GetItemString(spec_dict, "line_wavelengths"), NPY_FLOAT32);
-            PyArrayObject *lt   = as_contig(PyDict_GetItemString(spec_dict, "line_types"), NPY_UINT32);
-            PyArrayObject *lp   = as_contig(PyDict_GetItemString(spec_dict, "line_pols"), NPY_UINT32);
-            PyArrayObject *lrs  = as_contig(PyDict_GetItemString(spec_dict, "line_rad_sigma"), NPY_FLOAT32);
-            PyArrayObject *lv   = as_contig(PyDict_GetItemString(spec_dict, "line_vel"), NPY_FLOAT32);
+            PyArrayObject *lwl   = as_contig(PyDict_GetItemString(spec_dict, "line_wavelengths"), NPY_FLOAT32);
+            PyArrayObject *lt    = as_contig(PyDict_GetItemString(spec_dict, "line_types"), NPY_UINT32);
+            PyArrayObject *lp    = as_contig(PyDict_GetItemString(spec_dict, "line_pols"), NPY_UINT32);
+            PyArrayObject *la    = as_contig(PyDict_GetItemString(spec_dict, "line_alphas"), NPY_FLOAT32);
+            PyArrayObject *lrs   = as_contig(PyDict_GetItemString(spec_dict, "line_rad_sigma"), NPY_FLOAT32);
+            PyArrayObject *lv    = as_contig(PyDict_GetItemString(spec_dict, "line_vel"), NPY_FLOAT32);
             PyArrayObject *bf    = as_contig(PyDict_GetItemString(spec_dict, "tri_bfield"), NPY_FLOAT32);
             PyArrayObject *cont  = as_contig(PyDict_GetItemString(spec_dict, "tri_cont"), NPY_FLOAT32);
             PyArrayObject *tfl   = as_contig(PyDict_GetItemString(spec_dict, "tri_flags"), NPY_UINT8);
@@ -1216,8 +1236,9 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
             const float    *wl_p = (const float *)PyArray_DATA(lwl);
             const uint32_t *lt_p = (const uint32_t *)PyArray_DATA(lt);
             const uint32_t *lp_p = (const uint32_t *)PyArray_DATA(lp);
+            const float    *la_p = (const float *)PyArray_DATA(la);
             for (size_t i = 0; i < n_meta; ++i) {
-                metas[i] = {wl_p[i], lt_p[i], lp_p[i], 0u};
+                metas[i] = {wl_p[i], lt_p[i], lp_p[i], la_p[i]};
             }
 
             h->buf_line_meta    = make_shared_buffer(h->device, metas.data(), metas.size() * sizeof(LineMeta));
@@ -1227,7 +1248,7 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
             h->buf_tri_cont     = make_shared_buffer(h->device, PyArray_DATA(cont), (size_t)PyArray_NBYTES(cont));
             h->buf_tri_flags    = make_shared_buffer(h->device, PyArray_DATA(tfl), (size_t)PyArray_NBYTES(tfl));
 
-            Py_DECREF(lwl); Py_DECREF(lt); Py_DECREF(lp);
+            Py_DECREF(lwl); Py_DECREF(lt); Py_DECREF(lp); Py_DECREF(la);
             Py_DECREF(lrs); Py_DECREF(lv); Py_DECREF(bf); Py_DECREF(cont); Py_DECREF(tfl);
         } else {
             h->spec_n_lines    = 0;
@@ -1239,6 +1260,18 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
             h->buf_tri_bfield   = make_shared_buffer(h->device, nullptr, 0);
             h->buf_tri_cont     = make_shared_buffer(h->device, nullptr, 0);
             h->buf_tri_flags    = make_shared_buffer(h->device, nullptr, 0);
+        }
+
+        if (beam_dict != Py_None && PyDict_Check(beam_dict)) {
+            uint32_t n_beams = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(beam_dict, "n_beams"));
+            h->spec_n_beams = n_beams;
+            PyArrayObject *bblob = as_contig(PyDict_GetItemString(beam_dict, "beam_blob"), NPY_FLOAT32);
+            if (!bblob) return nullptr;
+            h->buf_beam_blob = make_shared_buffer(h->device, PyArray_DATA(bblob), (size_t)PyArray_NBYTES(bblob));
+            Py_DECREF(bblob);
+        } else {
+            h->spec_n_beams = 0;
+            h->buf_beam_blob = make_shared_buffer(h->device, nullptr, 0);
         }
     }
     Py_RETURN_NONE;
@@ -1296,6 +1329,7 @@ static bool execute_spectral_chords(
     params.w2p_row0      = h->w2p_row0;
     params.w2p_row1      = h->w2p_row1;
     params.w2p_row2      = h->w2p_row2;
+    params.n_beams       = h->spec_n_beams;
 
     uint32_t n_out = use_filters ? n_filters : bins;
     n_out_ref = n_out;
@@ -1422,6 +1456,7 @@ static bool execute_spectral_chords(
             [enc setBuffer:buf_rays            offset:0 atIndex:26];
             [enc setBuffer:h->buf_tri_flags    offset:0 atIndex:27];
             [enc setBuffer:buf_chords          offset:0 atIndex:28];
+            [enc setBuffer:h->buf_beam_blob    offset:0 atIndex:29];
             [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
 
             [enc dispatchThreadgroups:MTLSizeMake(cur, cur_chords, 1) threadsPerThreadgroup:tgSize];
@@ -1660,6 +1695,312 @@ static PyObject *py_render_fan_spectral(PyObject *self, PyObject *args) {
 
         PyObject *ret = PyTuple_Pack(3, (PyObject *)out_mean, (PyObject *)out_var, (PyObject *)out_rays);
         Py_DECREF(out_mean); Py_DECREF(out_var); Py_DECREF(out_rays);
+        return ret;
+    }
+}
+
+static PyObject *py_render_pinhole_spectral(PyObject *self, PyObject *args) {
+    PyObject *capsule = nullptr;
+    PyObject *cam_dict = nullptr;
+    PyObject *coords_obj = nullptr;
+    uint32_t batch_spp = 64;
+    PyObject *filter_mat_obj = Py_None;
+
+    if (!PyArg_ParseTuple(args, "OOO|IO", &capsule, &cam_dict, &coords_obj, &batch_spp, &filter_mat_obj)) {
+        return nullptr;
+    }
+
+    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    if (!h || !h->pso_pinhole_spectral || !h->pso_reduce_spectra || !h->pso_reduce_spectra_filtered) {
+        PyErr_SetString(PyExc_RuntimeError, "Spectral Metal pipeline not initialized; call upload_spectral_data first.");
+        return nullptr;
+    }
+
+    PyArrayObject *coords_arr = as_contig(coords_obj, NPY_UINT32);
+    if (!coords_arr) return nullptr;
+    uint32_t total_tasks = (uint32_t)PyArray_DIM(coords_arr, 0);
+    const uint32_t *coords_ptr = (const uint32_t *)PyArray_DATA(coords_arr);
+
+    PyArrayObject *fmat_arr = nullptr;
+    if (filter_mat_obj != Py_None) {
+        fmat_arr = as_contig(filter_mat_obj, NPY_FLOAT64);
+        if (!fmat_arr) {
+            Py_DECREF(coords_arr);
+            return nullptr;
+        }
+    }
+    bool use_filters = (fmat_arr != nullptr);
+    uint32_t n_filters = use_filters ? (uint32_t)PyArray_DIM(fmat_arr, 0) : 0u;
+
+    @autoreleasepool {
+        SpectralParams params;
+        memset(&params, 0, sizeof(params));
+
+        PyArrayObject *c_orig = as_contig(PyDict_GetItemString(cam_dict, "origin"), NPY_FLOAT32);
+        PyArrayObject *c_r    = as_contig(PyDict_GetItemString(cam_dict, "right"), NPY_FLOAT32);
+        PyArrayObject *c_u    = as_contig(PyDict_GetItemString(cam_dict, "up"), NPY_FLOAT32);
+        PyArrayObject *c_f    = as_contig(PyDict_GetItemString(cam_dict, "forward"), NPY_FLOAT32);
+
+        const float *po = (const float *)PyArray_DATA(c_orig);
+        const float *pr = (const float *)PyArray_DATA(c_r);
+        const float *pu = (const float *)PyArray_DATA(c_u);
+        const float *pf = (const float *)PyArray_DATA(c_f);
+
+        float start_x = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_start_x"));
+        float start_y = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_start_y"));
+        float delta   = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_delta"));
+        float sens    = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "sensitivity"));
+
+        params.cam_origin_sx = simd_make_float4(po[0], po[1], po[2], start_x);
+        params.cam_right_sy  = simd_make_float4(pr[0], pr[1], pr[2], start_y);
+        params.cam_up_delta  = simd_make_float4(pu[0], pu[1], pu[2], delta);
+        params.cam_fwd_sens  = simd_make_float4(pf[0], pf[1], pf[2], sens);
+        Py_DECREF(c_orig); Py_DECREF(c_r); Py_DECREF(c_u); Py_DECREF(c_f);
+
+        uint32_t total_spp = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(cam_dict, "spp"));
+        uint32_t bins      = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(cam_dict, "bins"));
+        uint32_t n_out     = use_filters ? n_filters : bins;
+
+        params.bins                 = bins;
+        params.min_wavelength       = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "min_wavelength"));
+        params.max_wavelength       = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "max_wavelength"));
+        params.delta_wavelength     = (params.max_wavelength - params.min_wavelength) / (float)bins;
+        params.seed                 = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(cam_dict, "seed"));
+        params.max_depth            = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(cam_dict, "max_depth"));
+        params.extinction_min_depth = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(cam_dict, "extinction_min_depth"));
+        params.extinction_prob      = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "extinction_prob"));
+
+        params.has_plasma    = h->has_plasma;
+        params.n_lines       = h->spec_n_lines;
+        params.has_continuum = h->spec_has_cont;
+        params.has_bfield    = h->spec_has_bfield;
+        params.grid_dim      = h->grid_dim;
+        params.cyl_r_out     = h->cyl_r_out;
+        params.cyl_z_min     = h->cyl_z_min;
+        params.cyl_z_max     = h->cyl_z_max;
+        params.bgrid_dim     = h->bgrid_dim;
+        params.mesh_r_min    = h->mesh_r_min;
+        params.mesh_r_max    = h->mesh_r_max;
+        params.mesh_z_min    = h->mesh_z_min;
+        params.mesh_z_max    = h->mesh_z_max;
+        params.w2p_row0      = h->w2p_row0;
+        params.w2p_row1      = h->w2p_row1;
+        params.w2p_row2      = h->w2p_row2;
+        params.n_beams       = h->spec_n_beams;
+
+        id<MTLBuffer> buf_fmat   = nil;
+        id<MTLBuffer> buf_fspans = nil;
+        if (use_filters) {
+            const double *fmat_ptr = (const double *)PyArray_DATA(fmat_arr);
+            size_t fmat_n = (size_t)n_filters * (size_t)bins;
+            buf_fmat   = ensure_shared_buffer(h->device, h->scratch_filter_mat, fmat_n * sizeof(float));
+            buf_fspans = ensure_shared_buffer(h->device, h->scratch_filter_spans, (size_t)n_filters * 2u * sizeof(uint32_t));
+            float *fm_dst = (float *)[buf_fmat contents];
+            uint32_t *fs_dst = (uint32_t *)[buf_fspans contents];
+            for (uint32_t c = 0; c < n_filters; ++c) {
+                uint32_t j0 = bins, j1 = 0;
+                const double *row = fmat_ptr + (size_t)c * (size_t)bins;
+                float *dst_row = fm_dst + (size_t)c * (size_t)bins;
+                for (uint32_t j = 0; j < bins; ++j) {
+                    double v = row[j];
+                    dst_row[j] = (float)v;
+                    if (v != 0.0) {
+                        if (j < j0) j0 = j;
+                        if (j + 1 > j1) j1 = j + 1;
+                    }
+                }
+                fs_dst[c * 2u + 0u] = j0;
+                fs_dst[c * 2u + 1u] = j1;
+            }
+            Py_DECREF(fmat_arr);
+            fmat_arr = nullptr;
+        }
+
+        // Keep GPU-private scratch_spectra <= 64 MB (16M floats) and threadgroups <= 16,384/cmd
+        constexpr uint32_t kMaxSpecFloats = 16777216u;
+        constexpr uint32_t kMaxTGsPerCmd  = 16384u;
+        uint32_t cur_batch_spp = (batch_spp > 0u) ? batch_spp : 64u;
+        if (cur_batch_spp > total_spp) cur_batch_spp = total_spp;
+        if (cur_batch_spp < 1u) cur_batch_spp = 1u;
+
+        uint32_t max_px_by_mem = (bins > 0u) ? (kMaxSpecFloats / (cur_batch_spp * bins)) : total_tasks;
+        uint32_t max_px_by_tg  = kMaxTGsPerCmd / cur_batch_spp;
+        uint32_t max_px_tile   = max_px_by_mem < max_px_by_tg ? max_px_by_mem : max_px_by_tg;
+        if (max_px_tile < 1u) {
+            max_px_tile = 1u;
+            uint32_t spp_cap = (bins > 0u) ? (kMaxSpecFloats / bins) : cur_batch_spp;
+            if (spp_cap < 1u) spp_cap = 1u;
+            if (cur_batch_spp > spp_cap) cur_batch_spp = spp_cap;
+        }
+        if (max_px_tile > total_tasks) max_px_tile = total_tasks;
+        if (max_px_tile == 0u) max_px_tile = 1u;
+
+        id<MTLBuffer> buf_coords     = ensure_shared_buffer(h->device, h->scratch_coords, (size_t)max_px_tile * 2u * sizeof(uint32_t));
+        id<MTLBuffer> buf_spectra    = ensure_private_buffer(h->device, h->scratch_spectra, (size_t)max_px_tile * (size_t)cur_batch_spp * (size_t)bins * sizeof(float));
+        id<MTLBuffer> buf_rays       = ensure_shared_buffer(h->device, h->scratch_rays, (size_t)max_px_tile * (size_t)cur_batch_spp * sizeof(uint32_t));
+        id<MTLBuffer> buf_batch_mean = ensure_shared_buffer(h->device, h->scratch_mean, (size_t)max_px_tile * (size_t)n_out * sizeof(float));
+        id<MTLBuffer> buf_batch_m2   = ensure_shared_buffer(h->device, h->scratch_var,  (size_t)max_px_tile * (size_t)n_out * sizeof(float));
+
+        npy_intp dim2[2] = {(npy_intp)total_tasks, (npy_intp)n_out};
+        PyArrayObject *out_mean = (PyArrayObject *)PyArray_ZEROS(2, dim2, NPY_FLOAT64, 0);
+        PyArrayObject *out_var  = (PyArrayObject *)PyArray_ZEROS(2, dim2, NPY_FLOAT64, 0);
+        double *mean_ptr = (double *)PyArray_DATA(out_mean);
+        double *var_ptr  = (double *)PyArray_DATA(out_var);
+
+        constexpr uint32_t kSharedSpecMaxBins = 4096u;
+        size_t tg_bytes = (bins <= kSharedSpecMaxBins)
+            ? (((size_t)bins * sizeof(float) + 15u) & ~((size_t)15u))
+            : 16u;
+        if (tg_bytes < 16u) tg_bytes = 16u;
+        MTLSize tgSize    = MTLSizeMake(32, 1, 1);
+        MTLSize redTgSize = MTLSizeMake(32, 8, 1);
+
+        double inv_nm1 = (total_spp > 1u) ? (1.0 / (double)(total_spp - 1u)) : 0.0;
+        uint64_t total_rays = 0;
+
+        for (uint32_t p_off = 0; p_off < total_tasks; p_off += max_px_tile) {
+            uint32_t cur_px = total_tasks - p_off;
+            if (cur_px > max_px_tile) cur_px = max_px_tile;
+            memcpy([buf_coords contents], coords_ptr + (size_t)p_off * 2u, (size_t)cur_px * 2u * sizeof(uint32_t));
+
+            params.n_chords = cur_px;
+            size_t n_tile_vals = (size_t)cur_px * (size_t)n_out;
+            std::vector<double> tile_mean(n_tile_vals, 0.0);
+            std::vector<double> tile_m2(n_tile_vals, 0.0);
+
+            MTLSize redGridUnfilt = MTLSizeMake((bins + 31u) / 32u, cur_px, 1);
+            MTLSize redGridFilt   = MTLSizeMake(n_filters, cur_px, 1);
+
+            uint32_t done_spp = 0;
+            while (done_spp < total_spp) {
+                uint32_t cur_s = total_spp - done_spp;
+                if (cur_s > cur_batch_spp) cur_s = cur_batch_spp;
+
+                params.cur_samples   = cur_s;
+                params.sample_offset = done_spp;
+
+                id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:h->pso_pinhole_spectral];
+                for (id<MTLAccelerationStructure> blas in h->blasArray) {
+                    [enc useResource:blas usage:MTLResourceUsageRead];
+                }
+                [enc setAccelerationStructure:h->tlas atBufferIndex:0];
+                [enc setBytes:&params length:sizeof(SpectralParams) atIndex:1];
+                [enc setBuffer:h->buf_instances    offset:0 atIndex:2];
+                [enc setBuffer:h->buf_meshes       offset:0 atIndex:3];
+                [enc setBuffer:h->buf_verts_3d     offset:0 atIndex:4];
+                [enc setBuffer:h->buf_tris_3d      offset:0 atIndex:5];
+                [enc setBuffer:h->buf_vnorms_3d    offset:0 atIndex:6];
+                [enc setBuffer:h->buf_vnorm_tris   offset:0 atIndex:7];
+                [enc setBuffer:h->buf_materials    offset:0 atIndex:8];
+                [enc setBuffer:h->buf_nk_table     offset:0 atIndex:9];
+                [enc setBuffer:h->buf_verts_2d     offset:0 atIndex:10];
+                [enc setBuffer:h->buf_tris_2d      offset:0 atIndex:11];
+                [enc setBuffer:h->buf_nbrs_2d      offset:0 atIndex:12];
+                [enc setBuffer:h->buf_grid_off     offset:0 atIndex:13];
+                [enc setBuffer:h->buf_grid_tris    offset:0 atIndex:14];
+                [enc setBuffer:h->buf_bedge_p01    offset:0 atIndex:15];
+                [enc setBuffer:h->buf_bedge_nc     offset:0 atIndex:16];
+                [enc setBuffer:h->buf_bedge_tri    offset:0 atIndex:17];
+                [enc setBuffer:h->buf_bgrid_off    offset:0 atIndex:18];
+                [enc setBuffer:h->buf_bgrid_edges  offset:0 atIndex:19];
+                [enc setBuffer:h->buf_line_meta    offset:0 atIndex:20];
+                [enc setBuffer:h->buf_line_rad_sig offset:0 atIndex:21];
+                [enc setBuffer:h->buf_line_vel     offset:0 atIndex:22];
+                [enc setBuffer:h->buf_tri_bfield   offset:0 atIndex:23];
+                [enc setBuffer:h->buf_tri_cont     offset:0 atIndex:24];
+                [enc setBuffer:buf_spectra         offset:0 atIndex:25];
+                [enc setBuffer:buf_rays            offset:0 atIndex:26];
+                [enc setBuffer:h->buf_tri_flags    offset:0 atIndex:27];
+                [enc setBuffer:buf_coords          offset:0 atIndex:28];
+                [enc setBuffer:h->buf_beam_blob    offset:0 atIndex:29];
+                [enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(cur_s, cur_px, 1) threadsPerThreadgroup:tgSize];
+                [enc endEncoding];
+
+                // Stage 2 (same command buffer): GPU Welford + Chan reduction per pixel
+                ReduceSpectraParams rparams = {cur_s, bins, n_filters, cur_px};
+                id<MTLComputeCommandEncoder> enc_red = [cmd computeCommandEncoder];
+                if (!use_filters) {
+                    [enc_red setComputePipelineState:h->pso_reduce_spectra];
+                    [enc_red setBytes:&rparams length:sizeof(ReduceSpectraParams) atIndex:0];
+                    [enc_red setBuffer:buf_spectra    offset:0 atIndex:1];
+                    [enc_red setBuffer:buf_batch_mean offset:0 atIndex:2];
+                    [enc_red setBuffer:buf_batch_m2   offset:0 atIndex:3];
+                    [enc_red dispatchThreadgroups:redGridUnfilt threadsPerThreadgroup:redTgSize];
+                } else {
+                    [enc_red setComputePipelineState:h->pso_reduce_spectra_filtered];
+                    [enc_red setBytes:&rparams length:sizeof(ReduceSpectraParams) atIndex:0];
+                    [enc_red setBuffer:buf_spectra    offset:0 atIndex:1];
+                    [enc_red setBuffer:buf_fmat       offset:0 atIndex:2];
+                    [enc_red setBuffer:buf_fspans     offset:0 atIndex:3];
+                    [enc_red setBuffer:buf_batch_mean offset:0 atIndex:4];
+                    [enc_red setBuffer:buf_batch_m2   offset:0 atIndex:5];
+                    [enc_red dispatchThreadgroups:redGridFilt threadsPerThreadgroup:redTgSize];
+                }
+                [enc_red endEncoding];
+
+                Py_BEGIN_ALLOW_THREADS
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                Py_END_ALLOW_THREADS
+
+                if (cmd.status != MTLCommandBufferStatusCompleted) {
+                    std::string msg = "Metal 2D spectral command buffer execution failed";
+                    if (cmd.error) {
+                        msg += ": ";
+                        msg += [[cmd.error localizedDescription] UTF8String];
+                    }
+                    Py_DECREF(coords_arr);
+                    Py_DECREF(out_mean);
+                    Py_DECREF(out_var);
+                    PyErr_SetString(PyExc_RuntimeError, msg.c_str());
+                    return nullptr;
+                }
+
+                const float *bm       = (const float *)[buf_batch_mean contents];
+                const float *bm_sm2   = (const float *)[buf_batch_m2 contents];
+                const uint32_t *r_ptr = (const uint32_t *)[buf_rays contents];
+
+                size_t n_ray_slots = (size_t)cur_px * (size_t)cur_s;
+                for (size_t i = 0; i < n_ray_slots; ++i) {
+                    total_rays += (uint64_t)r_ptr[i];
+                }
+
+                if (done_spp == 0u) {
+                    for (size_t idx = 0; idx < n_tile_vals; ++idx) {
+                        double sm2 = (double)bm_sm2[idx];
+                        tile_mean[idx] = (double)bm[idx];
+                        tile_m2[idx]   = sm2 * sm2;
+                    }
+                } else {
+                    double na = (double)done_spp;
+                    double nb = (double)cur_s;
+                    double nt = na + nb;
+                    double nb_over_nt = nb / nt;
+                    double na_nb_over_nt = (na * nb) / nt;
+                    for (size_t idx = 0; idx < n_tile_vals; ++idx) {
+                        double sm2 = (double)bm_sm2[idx];
+                        double d = (double)bm[idx] - tile_mean[idx];
+                        tile_mean[idx] += d * nb_over_nt;
+                        tile_m2[idx]   += sm2 * sm2 + d * d * na_nb_over_nt;
+                    }
+                }
+                done_spp += cur_s;
+            }
+
+            size_t dst_off = (size_t)p_off * (size_t)n_out;
+            for (size_t idx = 0; idx < n_tile_vals; ++idx) {
+                mean_ptr[dst_off + idx] = tile_mean[idx];
+                var_ptr[dst_off + idx]  = tile_m2[idx] * inv_nm1;
+            }
+        }
+
+        Py_DECREF(coords_arr);
+        PyObject *rays_py = PyLong_FromUnsignedLongLong((unsigned long long)total_rays);
+        PyObject *ret = PyTuple_Pack(3, (PyObject *)out_mean, (PyObject *)out_var, rays_py);
+        Py_DECREF(out_mean); Py_DECREF(out_var); Py_DECREF(rays_py);
         return ret;
     }
 }
@@ -2205,6 +2546,7 @@ static PyMethodDef MetalBackendMethods[] = {
     {"upload_optical_data", py_upload_optical_data, METH_VARARGS, "Compile optical shader lazily and upload importance spheres + per-slice optical material table."},
     {"upload_optical_spectrum", py_upload_optical_spectrum, METH_VARARGS, "Compile optical shader lazily and upload full-spectrum material table + CIE XYZ weights for Hero-Wavelength tracing."},
     {"render_pinhole_power", py_render_pinhole_power, METH_VARARGS, "Run Metal ray-tracing kernel for PinholeCamera."},
+    {"render_pinhole_spectral", py_render_pinhole_spectral, METH_VARARGS, "Run 2D imaging spectroscopy Metal kernel for PinholeCamera (SpectralRadiancePipeline2D / SpectralPowerPipeline2D)."},
     {"render_pinhole_optical_mono", py_render_pinhole_optical_mono, METH_VARARGS, "Run dispersive optical Metal kernel for PinholeCamera (Dielectric / Emitter / RGBPipeline2D)."},
     {"render_pinhole_optical_hero4", py_render_pinhole_optical_hero4, METH_VARARGS, "Run 4-bin Hero-Wavelength spectral optical Metal kernel for RGBPipeline2D."},
     {"render_observer0d", py_render_observer0d, METH_VARARGS, "Run Metal ray-tracing kernel for FibreOptic / SightLine (0D / Polychromator)."},

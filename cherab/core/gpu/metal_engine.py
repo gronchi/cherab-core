@@ -31,15 +31,17 @@ from raysect.optical.observer.nonimaging.sightline import SightLine
 from raysect.optical.observer.pipeline.mono.power import PowerPipeline0D, PowerPipeline2D
 from raysect.optical.observer.pipeline.mono.radiance import RadiancePipeline0D, RadiancePipeline2D
 from raysect.optical.observer.pipeline.rgb import RGBPipeline2D
-from raysect.optical.observer.pipeline.spectral.power import SpectralPowerPipeline0D
-from raysect.optical.observer.pipeline.spectral.radiance import SpectralRadiancePipeline0D
+from raysect.optical.observer.pipeline.spectral.power import SpectralPowerPipeline0D, SpectralPowerPipeline2D
+from raysect.optical.observer.pipeline.spectral.radiance import SpectralRadiancePipeline0D, SpectralRadiancePipeline2D
 
 from cherab.core.gpu._scene_extract import (
+    beam_state_key,
     bulk_update_observer_stats,
     bulk_update_power_pipeline_2d,
     bulk_update_power_pipeline_2d_coords,
     bulk_update_rgb_pipeline_2d,
     bulk_update_rgb_pipeline_2d_xyz,
+    bulk_update_spectral_pipeline_2d,
     extract_power_pipeline0d_filter,
     extract_power_pipeline_filter,
     is_plasma_cache_valid,
@@ -98,10 +100,17 @@ def _world_topology_key(world) -> Tuple:
     topo_items = []
     for prim in world.primitives:
         mat = prim.material
-        if hasattr(prim, "data"):
-            topo_items.append(("mesh", id(prim), id(prim.data), id(mat)))
-        elif type(mat).__name__ == "PlasmaMaterial":
+        mat_name = type(mat).__name__
+        if mat_name == "PlasmaMaterial":
             topo_items.append(("plasma", id(prim), id(mat)))
+        elif mat_name == "BeamMaterial":
+            topo_items.append(("beam", id(prim), id(mat)))
+        elif mat_name == "RadiationFunction" or (
+            mat_name == "VolumeTransform" and type(mat.material).__name__ == "RadiationFunction"
+        ):
+            topo_items.append(("radfunc", id(prim), id(mat)))
+        elif hasattr(prim, "data"):
+            topo_items.append(("mesh", id(prim), id(prim.data), id(mat)))
         else:
             topo_items.append(("prim", id(prim), id(mat)))
     return tuple(topo_items)
@@ -185,6 +194,8 @@ class MetalEngine(RenderEngine):
         self._optical_imp_uploaded: set = set()
         # Track which channel/spectral key is currently uploaded in each metal handle
         self._active_channel_key: Dict[Tuple, Tuple] = {}
+        # Track last-baked beam state fingerprints to catch beam parameter mutations
+        self._beam_state_cache: Dict[Tuple, Tuple] = {}
         # Cache uint32 task coordinate array across spectral slices of the same observe() pass
         self._tasks_cache_key: Optional[Tuple[int, int]] = None
         self._tasks_cache_arr: Optional[np.ndarray] = None
@@ -200,6 +211,7 @@ class MetalEngine(RenderEngine):
         self._optical_spectrum_cache.clear()
         self._optical_imp_uploaded.clear()
         self._active_channel_key.clear()
+        self._beam_state_cache.clear()
         self._tasks_cache_key = None
         self._tasks_cache_arr = None
 
@@ -333,7 +345,10 @@ class MetalEngine(RenderEngine):
             handle, compiled_geom = geom_entry
 
         pm = compiled_geom.plasma_material
-        if pm is not None and not is_plasma_cache_valid(pm):
+        bms = compiled_geom.beam_materials
+        cur_beam_state = tuple(beam_state_key(bm) for bm in bms) if bms else ()
+        beam_invalidated = bool(bms) and (self._beam_state_cache.get(topo_key) != cur_beam_state)
+        if (pm is not None and not is_plasma_cache_valid(pm)) or beam_invalidated:
             for k in [k for k in self._channel_cache if k[0] == topo_key]:
                 del self._channel_cache[k]
             for k in [k for k in self._spectral_cache if k[0] == topo_key]:
@@ -344,6 +359,9 @@ class MetalEngine(RenderEngine):
         if spec_data is None:
             spec_data = self._compiler.compile_spectral(compiled_geom, wl_key[0], wl_key[1], wl_key[2])
             self._spectral_cache[spec_key] = spec_data
+            if bms:
+                # Re-capture state after compile_spectral populates attenuator caches
+                self._beam_state_cache[topo_key] = tuple(beam_state_key(bm) for bm in bms)
 
         if need_build_handle:
             if self._shader_src is None:
@@ -372,6 +390,7 @@ class MetalEngine(RenderEngine):
                 spec_data.mat_nk_offsets,
                 spec_data.nk_table,
                 spec_data.plasma_spectral,
+                spec_data.beam_spectral,
             )
             self._active_channel_key[topo_key] = active_tag
 
@@ -390,9 +409,9 @@ class MetalEngine(RenderEngine):
         else:
             handle, compiled_geom = geom_entry
 
-        if compiled_geom.plasma_material is not None:
+        if compiled_geom.plasma_material is not None or compiled_geom.beam_materials:
             raise UnsupportedGPUSceneError(
-                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial volumes "
+                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial/BeamMaterial volumes "
                 "with Dielectric/RGB pipelines."
             )
 
@@ -456,9 +475,9 @@ class MetalEngine(RenderEngine):
         else:
             handle, compiled_geom = geom_entry
 
-        if compiled_geom.plasma_material is not None:
+        if compiled_geom.plasma_material is not None or compiled_geom.beam_materials:
             raise UnsupportedGPUSceneError(
-                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial volumes "
+                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial/BeamMaterial volumes "
                 "with Dielectric/RGB pipelines."
             )
 
@@ -593,12 +612,17 @@ class MetalEngine(RenderEngine):
         is_0d_spectral = False
         is_0d_mono = False
         is_pinhole_rgb = False
+        is_pinhole_spectral = False
         if is_pinhole:
+            is_pinhole_spectral = bool(pipelines) and all(isinstance(p, SpectralPowerPipeline2D) for p in pipelines)
             is_pinhole_rgb = bool(pipelines) and any(isinstance(p, RGBPipeline2D) for p in pipelines)
-            valid_pipes = bool(pipelines) and all(
-                isinstance(p, (PowerPipeline2D, RGBPipeline2D)) for p in pipelines
+            valid_pipes = is_pinhole_spectral or (
+                bool(pipelines) and all(isinstance(p, (PowerPipeline2D, RGBPipeline2D)) for p in pipelines)
             )
-            expected_desc = "PowerPipeline2D / RadiancePipeline2D / RGBPipeline2D"
+            expected_desc = (
+                "PowerPipeline2D / RadiancePipeline2D / RGBPipeline2D / "
+                "SpectralPowerPipeline2D / SpectralRadiancePipeline2D"
+            )
         else:
             is_0d_mono = bool(pipelines) and all(isinstance(p, PowerPipeline0D) for p in pipelines)
             is_0d_spectral = bool(pipelines) and all(isinstance(p, SpectralPowerPipeline0D) for p in pipelines)
@@ -645,21 +669,137 @@ class MetalEngine(RenderEngine):
             image_start_x = 0.5 * nx * image_delta
             image_start_y = 0.5 * ny * image_delta
 
+            # Route 2D Imaging Spectroscopy (SpectralRadiancePipeline2D / SpectralPowerPipeline2D)
+            # straight to the warp-cooperative spectral Metal kernel + GPU reduction!
+            if is_pinhole_spectral:
+                if not tasks:
+                    return
+                coords_u32 = self._get_tasks_coords_u32(tasks)
+                try:
+                    handle, spec_data = self._prepare_scene_and_spectral(world, template)
+                except UnsupportedGPUSceneError as err:
+                    return self._fallback_or_raise(
+                        str(err), err,
+                        tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                        quiet=quiet,
+                    )
+
+                spp_2d = int(observer.pixel_samples)
+                spec_cam_dict = {
+                    "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                    "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                    "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                    "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                    "image_start_x": float(image_start_x),
+                    "image_start_y": float(image_start_y),
+                    "image_delta": float(image_delta),
+                    "sensitivity": sens,
+                    "spp": spp_2d,
+                    "bins": int(spec_data.bins),
+                    "min_wavelength": float(spec_data.min_wavelength),
+                    "max_wavelength": float(spec_data.max_wavelength),
+                    "max_depth": int(template.max_depth),
+                    "extinction_min_depth": int(template.extinction_min_depth),
+                    "extinction_prob": float(template.extinction_prob),
+                    "seed": run_seed,
+                }
+                mean_2d, var_2d, total_rays = _metal_backend.render_pinhole_spectral(
+                    handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64)
+                )
+                for pipe in pipelines:
+                    p_scale = 1.0 if isinstance(pipe, SpectralRadiancePipeline2D) else sens
+                    bulk_update_spectral_pipeline_2d(
+                        pipe, slice_id, coords_u32, mean_2d, var_2d, p_scale, spp_2d
+                    )
+                bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+                return
+
+            # Route RGBPipeline2D on PlasmaMaterial / BeamMaterial / RadiationFunction volumes
+            # to the spectral Metal kernel with exact 3-channel CIE XYZ GPU filter reduction!
+            has_volume_emitter = False
+            has_opt_mat = False
+            for prim in world.primitives:
+                m_name = type(prim.material).__name__
+                if m_name in ("PlasmaMaterial", "BeamMaterial", "RadiationFunction") or (
+                    m_name == "VolumeTransform" and type(prim.material.material).__name__ == "RadiationFunction"
+                ):
+                    has_volume_emitter = True
+                elif m_name in ("Dielectric", "UniformSurfaceEmitter"):
+                    has_opt_mat = True
+
+            if is_pinhole_rgb and has_volume_emitter and not has_opt_mat:
+                if not tasks:
+                    return
+                coords_u32 = self._get_tasks_coords_u32(tasks)
+                try:
+                    handle, spec_data = self._prepare_scene_and_spectral(world, template)
+                except UnsupportedGPUSceneError as err:
+                    return self._fallback_or_raise(
+                        str(err), err,
+                        tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                        quiet=quiet,
+                    )
+
+                n_bins = int(spec_data.bins)
+                w_min = float(spec_data.min_wavelength)
+                w_max = float(spec_data.max_wavelength)
+                dw = (w_max - w_min) / float(n_bins)
+                xyz_table = np.asarray(resample_ciexyz(w_min, w_max, n_bins), dtype=np.float64)
+
+                # Rows 0..2 = CIE (X, Y, Z) weighted by dw * sens; append any co-attached Power/Radiance filters
+                filt_rows = [xyz_table[:, 0] * (dw * sens), xyz_table[:, 1] * (dw * sens), xyz_table[:, 2] * (dw * sens)]
+                pipe_filt_idx = []
+                for p in pipelines:
+                    if isinstance(p, RGBPipeline2D):
+                        pipe_filt_idx.append(-1)
+                    else:
+                        pf = extract_power_pipeline_filter(p, slice_id)
+                        pipe_filt_idx.append(len(filt_rows))
+                        filt_rows.append(pf * dw)
+                filter_matrix = np.ascontiguousarray(np.stack(filt_rows, axis=0), dtype=np.float64)
+
+                spp_2d = int(observer.pixel_samples)
+                spec_cam_dict = {
+                    "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                    "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                    "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                    "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                    "image_start_x": float(image_start_x),
+                    "image_start_y": float(image_start_y),
+                    "image_delta": float(image_delta),
+                    "sensitivity": sens,
+                    "spp": spp_2d,
+                    "bins": n_bins,
+                    "min_wavelength": w_min,
+                    "max_wavelength": w_max,
+                    "max_depth": int(template.max_depth),
+                    "extinction_min_depth": int(template.extinction_min_depth),
+                    "extinction_prob": float(template.extinction_prob),
+                    "seed": run_seed,
+                }
+                mean_f, var_f, total_rays = _metal_backend.render_pinhole_spectral(
+                    handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64), filter_matrix
+                )
+                mean_xyz = np.ascontiguousarray(mean_f[:, :3], dtype=np.float64)
+                var_xyz = np.ascontiguousarray(var_f[:, :3], dtype=np.float64)
+                for p, fidx in zip(pipelines, pipe_filt_idx):
+                    if fidx < 0:
+                        bulk_update_rgb_pipeline_2d_xyz(p, coords_u32, mean_xyz, var_xyz, 1.0)
+                    else:
+                        p_sc = 1.0 if isinstance(p, RadiancePipeline2D) else sens
+                        bulk_update_power_pipeline_2d_coords(
+                            p,
+                            coords_u32,
+                            np.ascontiguousarray(mean_f[:, fidx], dtype=np.float64),
+                            np.ascontiguousarray(var_f[:, fidx], dtype=np.float64),
+                            p_sc,
+                        )
+                bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+                return
+
             # Route RGBPipeline2D (or scenes with Dielectric / UniformSurfaceEmitter) to the
             # dispersive optical Metal kernel (supports active task lists & RGBAdaptiveSampler2D).
-            use_optical_kernel = is_pinhole_rgb
-            if not use_optical_kernel:
-                topo_key = _world_topology_key(world)
-                cached = self._geom_cache.get(topo_key)
-                if cached is not None and cached[1].has_optical_materials:
-                    use_optical_kernel = True
-                elif cached is None:
-                    # Peek if any primitive has Dielectric or UniformSurfaceEmitter
-                    for prim in world.primitives:
-                        m_name = type(prim.material).__name__
-                        if m_name in ("Dielectric", "UniformSurfaceEmitter"):
-                            use_optical_kernel = True
-                            break
+            use_optical_kernel = is_pinhole_rgb or has_opt_mat
 
             if use_optical_kernel:
                 if not tasks:
@@ -798,12 +938,58 @@ class MetalEngine(RenderEngine):
             unique_filters, filter_keys, pipe_to_chan = self._deduplicate_filters(pipelines, slice_id, False)
             try:
                 handle, chan_data = self._prepare_scene_and_channels(world, template, unique_filters, filter_keys)
-            except UnsupportedGPUSceneError as err:
-                return self._fallback_or_raise(
-                    str(err), err,
-                    tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
-                    quiet=quiet,
+            except UnsupportedGPUSceneError:
+                # Automatically upgrade to full spectral 2D GPU kernel + exact filter projection
+                # (handles 3D BeamMaterial volumes, narrowband Doppler/Zeeman filters, Stark lines, etc.)
+                if not tasks:
+                    return
+                coords_u32 = self._get_tasks_coords_u32(tasks)
+                try:
+                    handle, spec_data = self._prepare_scene_and_spectral(world, template)
+                except UnsupportedGPUSceneError as err:
+                    return self._fallback_or_raise(
+                        str(err), err,
+                        tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                        quiet=quiet,
+                    )
+
+                delta_wl = float(spec_data.max_wavelength - spec_data.min_wavelength) / float(spec_data.bins)
+                filter_matrix = np.ascontiguousarray(
+                    np.stack([f * delta_wl for f in unique_filters], axis=0), dtype=np.float64
                 )
+                spp_2d = int(observer.pixel_samples)
+                spec_cam_dict = {
+                    "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                    "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                    "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                    "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                    "image_start_x": float(image_start_x),
+                    "image_start_y": float(image_start_y),
+                    "image_delta": float(image_delta),
+                    "sensitivity": sens,
+                    "spp": spp_2d,
+                    "bins": int(spec_data.bins),
+                    "min_wavelength": float(spec_data.min_wavelength),
+                    "max_wavelength": float(spec_data.max_wavelength),
+                    "max_depth": int(template.max_depth),
+                    "extinction_min_depth": int(template.extinction_min_depth),
+                    "extinction_prob": float(template.extinction_prob),
+                    "seed": run_seed,
+                }
+                mean_f, var_f, total_rays = _metal_backend.render_pinhole_spectral(
+                    handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64), filter_matrix
+                )
+                for pipe, ch_idx in zip(pipelines, pipe_to_chan):
+                    p_sc = 1.0 if isinstance(pipe, RadiancePipeline2D) else sens
+                    bulk_update_power_pipeline_2d_coords(
+                        pipe,
+                        coords_u32,
+                        np.ascontiguousarray(mean_f[:, ch_idx], dtype=np.float64),
+                        np.ascontiguousarray(var_f[:, ch_idx], dtype=np.float64),
+                        p_sc,
+                    )
+                bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+                return
 
             cam_dict = {
                 "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),

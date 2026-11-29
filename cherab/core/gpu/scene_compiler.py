@@ -25,16 +25,23 @@ from raysect.optical.material import (
     Lambert,
     RoughConductor,
     UniformSurfaceEmitter,
+    VolumeTransform,
 )
 from raysect.optical.material.emitter.inhomogeneous import NumericalIntegrator
 from raysect.primitive import Cylinder, Mesh, Sphere, Subtract
 
+from cherab.core.beam.material import BeamMaterial
 from cherab.core.plasma.material import PlasmaMaterial
+from cherab.tools.emitters import RadiationFunction
 from cherab.core.gpu._scene_extract import (
     bake_channel_emissivity,
+    bake_radfunc_emissivity,
+    bake_spectral_beams_data,
     bake_spectral_plasma_data,
+    extract_beam_material_info,
     extract_mesh_kdtree_2d,
     extract_plasma_material_info,
+    extract_radfunc_info,
 )
 from cherab.core.gpu.csg_tessellate import is_tessellatable_primitive, tessellate_primitive
 
@@ -67,7 +74,7 @@ class CompiledChannelData:
 
 @dataclass
 class CompiledSpectralData:
-    """Full high-resolution spectral tables (full-res NK + per-triangle Doppler/Zeeman lines & continuum)."""
+    """Full high-resolution spectral tables (full-res NK + per-triangle Doppler/Zeeman lines & continuum + 3D beams)."""
 
     bins: int
     min_wavelength: float
@@ -75,6 +82,7 @@ class CompiledSpectralData:
     mat_nk_offsets: np.ndarray            # uint32[Nm]
     nk_table: np.ndarray                  # float32[total_entries, 2]
     plasma_spectral: Optional[Dict[str, Any]]
+    beam_spectral: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -117,7 +125,51 @@ class CompiledGPUScene:
     plasma: Optional[Dict[str, Any]]
     plasma_material: Optional[PlasmaMaterial]
     plasma_cell_map: Optional[np.ndarray]
+    beam_materials: List[BeamMaterial]
     topology_key: Tuple[Any, ...]
+    radfunc_info: Optional[Dict[str, Any]] = None
+
+
+def _extract_volume_transform_inv(vt: VolumeTransform) -> AffineMatrix3D:
+    """Return ``vt._transform_inv`` even on Raysect builds where ``VolumeTransform.transform`` returns None."""
+    tf = vt.transform
+    if tf is not None:
+        return tf.inverse()
+
+    # Upstream Raysect bug: VolumeTransform.transform getter returns None.
+    # Recover _transform_inv cleanly via VolumeTransform.evaluate_volume on 4 basis points.
+    from raysect.optical.material import Material as _RaysectMaterial
+
+    captured: List[Point3D] = []
+
+    class _ProbeMaterial(_RaysectMaterial):
+        def evaluate_volume(self, spectrum, world, ray, primitive, start_point, end_point, w2p, p2w):
+            captured.append(start_point)
+            captured.append(end_point)
+            return spectrum
+
+    orig_mat = vt.material
+    ident = AffineMatrix3D()
+    probe = _ProbeMaterial()
+    try:
+        vt.material = probe
+        vt.evaluate_volume(None, None, None, None, Point3D(0.0, 0.0, 0.0), Point3D(1.0, 0.0, 0.0), ident, ident)
+        vt.evaluate_volume(None, None, None, None, Point3D(0.0, 1.0, 0.0), Point3D(0.0, 0.0, 1.0), ident, ident)
+    finally:
+        vt.material = orig_mat
+
+    p0, px, py, pz = captured
+    vx = p0.vector_to(px)
+    vy = p0.vector_to(py)
+    vz = p0.vector_to(pz)
+    return AffineMatrix3D(
+        [
+            [vx.x, vy.x, vz.x, p0.x],
+            [vx.y, vy.y, vz.y, p0.y],
+            [vx.z, vy.z, vz.z, p0.z],
+            [0.0,  0.0,  0.0,  1.0],
+        ]
+    )
 
 
 def _affine_to_3x4(mat: AffineMatrix3D) -> np.ndarray:
@@ -195,7 +247,7 @@ def _extract_cylinder_bounds_in_plasma_space(
         outer_to_geom = AffineMatrix3D()
     elif isinstance(geom, Subtract) and isinstance(geom.primitive_a, Cylinder):
         outer = geom.primitive_a
-        outer_to_geom = outer.to(geom) if outer.parent is not None else outer.transform
+        outer_to_geom = outer.transform
         if isinstance(geom.primitive_b, Cylinder):
             cyl_r_in = float(geom.primitive_b.radius)
     else:
@@ -442,6 +494,10 @@ class GPUSceneCompiler:
         inst_meta_list: List[Tuple[int, int, int, int]] = []
 
         plasma_prim = None
+        radfunc_prim = None
+        radfunc_mat = None
+        radfunc_local_to_fn = None
+        beam_materials: List[BeamMaterial] = []
         topo_items = []
         imp_list: List[Tuple[float, float, float, float, float]] = []
         has_optical_materials = False
@@ -449,12 +505,37 @@ class GPUSceneCompiler:
         for prim in world.primitives:
             mat = prim.material
             if isinstance(mat, PlasmaMaterial):
-                if plasma_prim is not None:
+                if plasma_prim is not None or radfunc_prim is not None:
                     raise UnsupportedGPUSceneError(
-                        "GPU backend currently supports at most one PlasmaMaterial per World."
+                        "GPU backend currently supports at most one axisymmetric plasma/radiation volume per World."
                     )
                 plasma_prim = prim
                 topo_items.append(("plasma", id(prim), id(mat)))
+                continue
+
+            if isinstance(mat, RadiationFunction) or (
+                isinstance(mat, VolumeTransform) and isinstance(mat.material, RadiationFunction)
+            ):
+                if plasma_prim is not None or radfunc_prim is not None:
+                    raise UnsupportedGPUSceneError(
+                        "GPU backend currently supports at most one axisymmetric plasma/radiation volume per World."
+                    )
+                radfunc_prim = prim
+                if isinstance(mat, VolumeTransform):
+                    radfunc_mat = mat.material
+                    radfunc_local_to_fn = _extract_volume_transform_inv(mat)
+                else:
+                    radfunc_mat = mat
+                    radfunc_local_to_fn = AffineMatrix3D()
+                topo_items.append(("radfunc", id(prim), id(mat)))
+                continue
+
+            if isinstance(mat, BeamMaterial):
+                binfo = extract_beam_material_info(mat)
+                if not binfo["all_supported"]:
+                    raise UnsupportedGPUSceneError(binfo.get("reason", "Unsupported BeamMaterial for GPU backend."))
+                beam_materials.append(mat)
+                topo_items.append(("beam", id(prim), id(mat)))
                 continue
 
             if isinstance(prim, Mesh):
@@ -589,6 +670,7 @@ class GPUSceneCompiler:
         plasma_dict: Optional[Dict[str, Any]] = None
         plasma_mat: Optional[PlasmaMaterial] = None
         plasma_cell_map: Optional[np.ndarray] = None
+        radfunc_info: Optional[Dict[str, Any]] = None
 
         if plasma_prim is not None:
             plasma_mat = plasma_prim.material
@@ -654,6 +736,56 @@ class GPUSceneCompiler:
                 "mesh_z_min": float(z_min),
                 "mesh_z_max": float(z_max),
             }
+        elif radfunc_prim is not None:
+            rinfo = extract_radfunc_info(radfunc_mat.radiation_function)
+            kd = rinfo["shared_kdtree"]
+            if kd is None or not rinfo["kdtree_zero_outside"] or not rinfo["kdtree_piecewise_constant"]:
+                raise UnsupportedGPUSceneError(
+                    "GPU backend currently supports RadiationFunction volumes backed by a piecewise-constant "
+                    "axisymmetric 2D mesh (e.g. make_solps_emitter / SOLPSFunction2D)."
+                )
+            cyl_r_out, cyl_r_in, cyl_z_min, cyl_z_max = _extract_cylinder_bounds_in_plasma_space(
+                radfunc_prim, radfunc_local_to_fn
+            )
+            verts_2d, tris_2d, nbrs_2d, (r_min, r_max, z_min, z_max) = extract_mesh_kdtree_2d(kd)
+            grid_off, grid_tris = _build_2d_uniform_csr_grid(
+                verts_2d, tris_2d, r_min, r_max, z_min, z_max, grid_dim=self.grid_dim
+            )
+            bgrid_dim = max(16, self.grid_dim // 2)
+            bedge_p01, bedge_nc, bedge_tri, bgrid_off, bgrid_edges = _build_boundary_edges_and_grid(
+                verts_2d, tris_2d, nbrs_2d, r_min, r_max, z_min, z_max, bgrid_dim=bgrid_dim
+            )
+            w2fn = _affine_to_3x4(radfunc_local_to_fn * radfunc_prim.to_local()).astype(np.float32)
+            radfunc_info = {
+                "f2d": rinfo["f2d"],
+                "kd": kd,
+                "cell_map": rinfo["cell_map"],
+                "n_tris": len(tris_2d),
+            }
+            plasma_dict = {
+                "verts_2d": verts_2d,
+                "tris_2d": tris_2d,
+                "nbrs_2d": nbrs_2d,
+                "tri_emissivity": np.zeros(len(tris_2d), dtype=np.float32),
+                "grid_offsets": grid_off,
+                "grid_tris": grid_tris,
+                "grid_dim": self.grid_dim,
+                "bedge_p01": bedge_p01,
+                "bedge_nc": bedge_nc,
+                "bedge_tri": bedge_tri,
+                "bgrid_offsets": bgrid_off,
+                "bgrid_edges": bgrid_edges,
+                "bgrid_dim": bgrid_dim,
+                "world_to_plasma": np.ascontiguousarray(w2fn, dtype=np.float32),
+                "cyl_r_out": cyl_r_out,
+                "cyl_r_in": cyl_r_in,
+                "cyl_z_min": cyl_z_min,
+                "cyl_z_max": cyl_z_max,
+                "mesh_r_min": float(r_min),
+                "mesh_r_max": float(r_max),
+                "mesh_z_min": float(z_min),
+                "mesh_z_max": float(z_max),
+            }
 
         return CompiledGPUScene(
             meshes=meshes,
@@ -668,7 +800,9 @@ class GPUSceneCompiler:
             plasma=plasma_dict,
             plasma_material=plasma_mat,
             plasma_cell_map=plasma_cell_map,
+            beam_materials=beam_materials,
             topology_key=tuple(topo_items),
+            radfunc_info=radfunc_info,
         )
 
     def compile_channels(
@@ -697,6 +831,10 @@ class GPUSceneCompiler:
         if scene.has_optical_materials:
             raise UnsupportedGPUSceneError(
                 "Dielectric / UniformSurfaceEmitter materials are not supported in the plasma channel kernel."
+            )
+        if scene.beam_materials:
+            raise UnsupportedGPUSceneError(
+                "3D BeamMaterial volumes use the full spectral GPU kernel."
             )
         k_filters = len(unique_filters)
         if k_filters == 0 or k_filters > MAX_GPU_CHANNELS:
@@ -791,6 +929,15 @@ class GPUSceneCompiler:
                     "MetalEngine(allow_doppler_band_avg=True))."
                 )
             tri_emiss = np.ascontiguousarray(tri_emiss, dtype=np.float32)
+        elif scene.radfunc_info is not None:
+            rf = scene.radfunc_info
+            pd_f32 = bake_radfunc_emissivity(rf["f2d"], rf["kd"], rf["cell_map"])
+            dw_span = float(max_wavelength) - float(min_wavelength)
+            scales = (1.0 / (4.0 * math.pi * dw_span)) * channel_weights.sum(axis=1)
+            tri_emiss = np.ascontiguousarray(
+                pd_f32.astype(np.float64)[:, None] * scales[None, :],
+                dtype=np.float32,
+            )
 
         return CompiledChannelData(
             n_channels=n_channels,
@@ -863,6 +1010,39 @@ class GPUSceneCompiler:
                 )
             except ValueError as exc:
                 raise UnsupportedGPUSceneError(str(exc)) from exc
+        elif scene.radfunc_info is not None:
+            rf = scene.radfunc_info
+            nt = int(rf["n_tris"])
+            pd_f32 = bake_radfunc_emissivity(rf["f2d"], rf["kd"], rf["cell_map"])
+            dw_span = float(max_wavelength) - float(min_wavelength)
+            cont_val = (pd_f32.astype(np.float64) / (4.0 * math.pi * dw_span)).astype(np.float32)
+            tri_cont = np.ascontiguousarray(np.repeat(cont_val[:, None], 32, axis=1), dtype=np.float32)
+            tri_flags = np.ascontiguousarray(np.where(cont_val > 0.0, 8, 0), dtype=np.uint8)
+            plasma_spectral = {
+                "n_lines": 0,
+                "line_wavelengths": np.zeros(1, dtype=np.float32),
+                "line_types": np.zeros(1, dtype=np.uint32),
+                "line_pols": np.array([2], dtype=np.uint32),
+                "line_alphas": np.zeros(1, dtype=np.float32),
+                "line_rad_sigma": np.zeros((nt, 1, 4), dtype=np.float32),
+                "line_vel": np.zeros((nt, 1, 4), dtype=np.float32),
+                "has_bfield": 0,
+                "tri_bfield": np.zeros((nt, 4), dtype=np.float32),
+                "has_continuum": 1,
+                "tri_cont": tri_cont,
+                "tri_flags": tri_flags,
+            }
+
+        beam_spectral = None
+        if scene.beam_materials:
+            try:
+                beam_spectral = bake_spectral_beams_data(
+                    scene.beam_materials,
+                    float(min_wavelength),
+                    float(max_wavelength),
+                )
+            except ValueError as exc:
+                raise UnsupportedGPUSceneError(str(exc)) from exc
 
         return CompiledSpectralData(
             bins=int(bins),
@@ -871,6 +1051,7 @@ class GPUSceneCompiler:
             mat_nk_offsets=mat_nk_offsets,
             nk_table=nk_table,
             plasma_spectral=plasma_spectral,
+            beam_spectral=beam_spectral,
         )
 
     def compile_optical_slice(

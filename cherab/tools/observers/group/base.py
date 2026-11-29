@@ -131,6 +131,13 @@ class Observer0DGroup(Node):
         """
         Starts the observation.
         """
+        if self._observers:
+            engine = self._observers[0].render_engine
+            if hasattr(engine, "observe_chords") and all(
+                observer.render_engine is engine for observer in self._observers
+            ):
+                engine.observe_chords(self._observers)
+                return
         for observer in self._observers:
             observer.observe()
 
