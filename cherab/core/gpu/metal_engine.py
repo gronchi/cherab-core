@@ -1,0 +1,1158 @@
+"""
+Drop-in Raysect ``RenderEngine`` powered by Apple Metal hardware ray tracing.
+
+Supports:
+- ``PinholeCamera`` with ``PowerPipeline2D`` / ``RadiancePipeline2D``
+- ``FibreOptic`` and ``SightLine`` with ``PowerPipeline0D`` / ``RadiancePipeline0D``
+  (including ``cherab.tools.spectroscopy.Polychromator`` multi-filter arrays)
+- Instanced 3D ``Mesh`` walls (``AbsorbingSurface``, ``RoughConductor``,
+  ``Conductor``, ``Lambert``)
+- Axisymmetric 2D piecewise-constant ``PlasmaMaterial`` with
+  ``TotalRadiatedPower``, ``ExcitationLine``, ``RecombinationLine``,
+  ``ThermalCXLine``, and ``Bremsstrahlung``
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+import warnings
+
+import numpy as np
+
+from raysect.core import Point3D, Vector3D
+from raysect.core.workflow import MulticoreEngine, RenderEngine
+from raysect.optical.colour import resample_ciexyz
+from raysect.optical.observer.imaging.pinhole import PinholeCamera
+from raysect.optical.observer.nonimaging.fibreoptic import FibreOptic
+from raysect.optical.observer.nonimaging.sightline import SightLine
+from raysect.optical.observer.pipeline.mono.power import PowerPipeline0D, PowerPipeline2D
+from raysect.optical.observer.pipeline.mono.radiance import RadiancePipeline0D, RadiancePipeline2D
+from raysect.optical.observer.pipeline.rgb import RGBPipeline2D
+from raysect.optical.observer.pipeline.spectral.power import SpectralPowerPipeline0D
+from raysect.optical.observer.pipeline.spectral.radiance import SpectralRadiancePipeline0D
+
+from cherab.core.gpu._scene_extract import (
+    bulk_update_observer_stats,
+    bulk_update_power_pipeline_2d,
+    bulk_update_power_pipeline_2d_coords,
+    bulk_update_rgb_pipeline_2d,
+    bulk_update_rgb_pipeline_2d_xyz,
+    extract_power_pipeline0d_filter,
+    extract_power_pipeline_filter,
+    is_plasma_cache_valid,
+    update_power_pipeline_0d,
+)
+from cherab.core.gpu.scene_compiler import (
+    CompiledChannelData,
+    CompiledGPUScene,
+    CompiledOpticalSlice,
+    CompiledOpticalSpectrum,
+    CompiledSpectralData,
+    GPUSceneCompiler,
+    UnsupportedGPUSceneError,
+)
+
+try:
+    from cherab.core.gpu import _metal_backend
+except ImportError:
+    _metal_backend = None
+
+
+_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "plasma_trace.metal"
+_SPECTRAL_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "spectral_trace.metal"
+_OPTICAL_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "optical_trace.metal"
+
+OBS_PINHOLE = 0
+OBS_FIBREOPTIC = 1
+OBS_SIGHTLINE = 2
+
+
+def is_metal_available() -> bool:
+    """Return True if the native Apple Metal ray-tracing backend is available."""
+    return _metal_backend is not None and bool(_metal_backend.is_available())
+
+
+def metal_device_info() -> Optional[dict]:
+    """Return a dict describing the active Metal GPU, or None if unavailable."""
+    if _metal_backend is None:
+        return None
+    return _metal_backend.device_info()
+
+
+def _load_shader_source() -> str:
+    return _SHADER_PATH.read_text(encoding="utf-8")
+
+
+def _load_spectral_shader_source() -> str:
+    return _SPECTRAL_SHADER_PATH.read_text(encoding="utf-8")
+
+
+def _load_optical_shader_source() -> str:
+    return _OPTICAL_SHADER_PATH.read_text(encoding="utf-8")
+
+
+def _world_topology_key(world) -> Tuple:
+    topo_items = []
+    for prim in world.primitives:
+        mat = prim.material
+        if hasattr(prim, "data"):
+            topo_items.append(("mesh", id(prim), id(prim.data), id(mat)))
+        elif type(mat).__name__ == "PlasmaMaterial":
+            topo_items.append(("plasma", id(prim), id(mat)))
+        else:
+            topo_items.append(("prim", id(prim), id(mat)))
+    return tuple(topo_items)
+
+
+class MetalEngine(RenderEngine):
+    """
+    Apple Metal GPU ray-tracing RenderEngine for Raysect/CHERAB observers.
+
+    Supports ``PinholeCamera``, ``FibreOptic``, and ``SightLine`` (including
+    ``Polychromator`` multi-filter arrays) observing instanced 3D ``Mesh`` walls
+    and axisymmetric 2D ``PlasmaMaterial`` volumes. Unsupported configurations
+    transparently fall back to ``MulticoreEngine`` when ``fallback=True``.
+
+    Parameters
+    ----------
+    batch_spp : int, optional
+        Maximum samples per pixel dispatched per Metal command buffer for 2D
+        cameras (default=64; further capped automatically for high resolutions
+        to stay below macOS GPU interactivity watchdog timeouts).
+    batch_samples_0d : int, optional
+        Maximum ray samples dispatched per Metal command buffer for 0D observers
+        like ``FibreOptic`` and ``SightLine`` (default=32768).
+    grid_dim : int, optional
+        Resolution of the 2D uniform CSR grid overlaid on the axisymmetric
+        plasma mesh (default=128).
+    seed : int or None, optional
+        Fixed RNG seed for reproducible renders. When ``None`` (default), a
+        fresh random seed is generated per ``observe()`` call.
+    fallback : bool, optional
+        If ``True`` (default), transparently fall back to ``MulticoreEngine``
+        when Metal is unavailable or the scene uses unsupported features.
+        If ``False``, raise ``UnsupportedGPUSceneError`` / ``RuntimeError``.
+    fallback_engine : RenderEngine or None, optional
+        Custom fallback engine instance (defaults to ``MulticoreEngine()``).
+    allow_channel_avg : bool, optional
+        Allow collapsing broadband (>5% optical constant variation) reflective
+        materials into filter-weighted channel averages when ``bins > 16``
+        (default=False). Narrowband polychromator filters pass automatically.
+    allow_doppler_band_avg : bool, optional
+        Skip the 1% directional isotropy guard for Doppler/Zeeman-shifted line
+        emission across narrow filters (default=False).
+    """
+
+    def __init__(
+        self,
+        batch_spp: int = 64,
+        batch_samples_0d: int = 32768,
+        grid_dim: int = 128,
+        seed: Optional[int] = None,
+        fallback: bool = True,
+        fallback_engine: Optional[RenderEngine] = None,
+        allow_channel_avg: bool = False,
+        allow_doppler_band_avg: bool = False,
+        hero_wavelength: bool = True,
+    ):
+        self.batch_spp = max(1, int(batch_spp))
+        self.batch_samples_0d = max(256, int(batch_samples_0d))
+        self.grid_dim = max(8, int(grid_dim))
+        self.seed = seed
+        self.fallback = bool(fallback)
+        self.allow_channel_avg = bool(allow_channel_avg)
+        self.allow_doppler_band_avg = bool(allow_doppler_band_avg)
+        self.hero_wavelength = bool(hero_wavelength)
+        self._fallback_engine = fallback_engine
+        self._compiler = GPUSceneCompiler(grid_dim=self.grid_dim)
+        self._shader_src: Optional[str] = None
+        self._spectral_shader_src: Optional[str] = None
+        self._optical_shader_src: Optional[str] = None
+
+        # Level 1 cache: world topology -> (metal_handle, CompiledGPUScene)
+        self._geom_cache: Dict[Tuple, Tuple[object, CompiledGPUScene]] = {}
+        # Level 2 cache: (topology_key, wl_key, filter_keys) -> CompiledChannelData
+        self._channel_cache: Dict[Tuple, CompiledChannelData] = {}
+        # Level 2 spectral cache: (topology_key, wl_key) -> CompiledSpectralData
+        self._spectral_cache: Dict[Tuple, CompiledSpectralData] = {}
+        # Level 2 optical slice cache: (topology_key, w0, w1) -> CompiledOpticalSlice
+        self._optical_slice_cache: Dict[Tuple, CompiledOpticalSlice] = {}
+        # Level 2 optical full-spectrum cache: (topology_key, w0, w1, n_bins) -> CompiledOpticalSpectrum
+        self._optical_spectrum_cache: Dict[Tuple, CompiledOpticalSpectrum] = {}
+        self._optical_imp_uploaded: set = set()
+        # Track which channel/spectral key is currently uploaded in each metal handle
+        self._active_channel_key: Dict[Tuple, Tuple] = {}
+        # Cache uint32 task coordinate array across spectral slices of the same observe() pass
+        self._tasks_cache_key: Optional[Tuple[int, int]] = None
+        self._tasks_cache_arr: Optional[np.ndarray] = None
+        # Deterministic pass counter so repeated observe() passes with fixed seed stay independent
+        self._pass_counter: int = 0
+
+    def clear_cache(self):
+        """Release cached GPU acceleration structures and channel/spectral tables."""
+        self._geom_cache.clear()
+        self._channel_cache.clear()
+        self._spectral_cache.clear()
+        self._optical_slice_cache.clear()
+        self._optical_spectrum_cache.clear()
+        self._optical_imp_uploaded.clear()
+        self._active_channel_key.clear()
+        self._tasks_cache_key = None
+        self._tasks_cache_arr = None
+
+    def _get_fallback_engine(self) -> RenderEngine:
+        if self._fallback_engine is None:
+            self._fallback_engine = MulticoreEngine()
+        return self._fallback_engine
+
+    def _fallback_or_raise(
+        self,
+        reason: str,
+        exc: Exception,
+        tasks,
+        render,
+        update,
+        render_args,
+        render_kwargs,
+        update_args,
+        update_kwargs,
+        quiet: bool = False,
+    ):
+        if not self.fallback:
+            raise exc
+        if not quiet:
+            warnings.warn(
+                f"MetalEngine falling back to CPU MulticoreEngine: {reason}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return self._get_fallback_engine().run(
+            tasks,
+            render,
+            update,
+            render_args=render_args,
+            render_kwargs=render_kwargs,
+            update_args=update_args,
+            update_kwargs=update_kwargs,
+        )
+
+    def _prepare_scene_and_channels(
+        self,
+        world,
+        template,
+        unique_filters: List[np.ndarray],
+        filter_keys: Tuple[bytes, ...],
+    ) -> Tuple[object, CompiledChannelData]:
+        topo_key = _world_topology_key(world)
+        wl_key = (float(template.min_wavelength), float(template.max_wavelength), int(template.bins))
+        chan_key = (topo_key, wl_key, filter_keys)
+
+        # 1. Geometry + BLAS/TLAS (cached across observers & filter sets)
+        geom_entry = self._geom_cache.get(topo_key)
+        need_build_handle = False
+        if geom_entry is None:
+            compiled_geom = self._compiler.compile_geometry(world)
+            need_build_handle = True
+            handle = None
+        else:
+            handle, compiled_geom = geom_entry
+
+        # 2. Check plasma invalidation -> clear channel & spectral caches for this topology
+        pm = compiled_geom.plasma_material
+        plasma_invalidated = pm is not None and not is_plasma_cache_valid(pm)
+        if plasma_invalidated:
+            for k in [k for k in self._channel_cache if k[0] == topo_key]:
+                del self._channel_cache[k]
+            for k in [k for k in self._spectral_cache if k[0] == topo_key]:
+                del self._spectral_cache[k]
+            self._active_channel_key.pop(topo_key, None)
+
+        # 3. Compile or fetch spectral channel tables (materials + plasma emissivity)
+        chan_data = self._channel_cache.get(chan_key)
+        if chan_data is None:
+            chan_data = self._compiler.compile_channels(
+                compiled_geom,
+                wl_key[0],
+                wl_key[1],
+                wl_key[2],
+                unique_filters,
+                allow_channel_avg=self.allow_channel_avg,
+                allow_doppler_band_avg=self.allow_doppler_band_avg,
+            )
+            self._channel_cache[chan_key] = chan_data
+
+        # 4. Build Metal handle (if first time) or update channel buffers in-place
+        active_tag = ("chan", chan_key)
+        if need_build_handle:
+            if self._shader_src is None:
+                self._shader_src = _load_shader_source()
+            plasma_dict = compiled_geom.plasma
+            if plasma_dict is not None and chan_data.tri_emissivity is not None:
+                plasma_dict = dict(plasma_dict)
+                plasma_dict["tri_emissivity"] = chan_data.tri_emissivity
+            handle = _metal_backend.build_scene(
+                self._shader_src,
+                compiled_geom.meshes,
+                compiled_geom.inst_transforms,
+                compiled_geom.inst_normal_matrices,
+                compiled_geom.inst_meta,
+                compiled_geom.mat_types,
+                compiled_geom.mat_roughness,
+                chan_data.mat_nk_offsets,
+                chan_data.nk_table,
+                plasma_dict,
+            )
+            self._geom_cache[compiled_geom.topology_key] = (handle, compiled_geom)
+            self._active_channel_key[compiled_geom.topology_key] = active_tag
+        elif self._active_channel_key.get(topo_key) != active_tag:
+            _metal_backend.update_channels(
+                handle,
+                chan_data.mat_nk_offsets,
+                chan_data.nk_table,
+                chan_data.tri_emissivity,
+            )
+            self._active_channel_key[topo_key] = active_tag
+
+        return handle, chan_data
+
+    def _prepare_scene_and_spectral(self, world, template) -> Tuple[object, CompiledSpectralData]:
+        topo_key = _world_topology_key(world)
+        wl_key = (float(template.min_wavelength), float(template.max_wavelength), int(template.bins))
+        spec_key = (topo_key, wl_key)
+
+        geom_entry = self._geom_cache.get(topo_key)
+        need_build_handle = False
+        if geom_entry is None:
+            compiled_geom = self._compiler.compile_geometry(world)
+            need_build_handle = True
+            handle = None
+        else:
+            handle, compiled_geom = geom_entry
+
+        pm = compiled_geom.plasma_material
+        if pm is not None and not is_plasma_cache_valid(pm):
+            for k in [k for k in self._channel_cache if k[0] == topo_key]:
+                del self._channel_cache[k]
+            for k in [k for k in self._spectral_cache if k[0] == topo_key]:
+                del self._spectral_cache[k]
+            self._active_channel_key.pop(topo_key, None)
+
+        spec_data = self._spectral_cache.get(spec_key)
+        if spec_data is None:
+            spec_data = self._compiler.compile_spectral(compiled_geom, wl_key[0], wl_key[1], wl_key[2])
+            self._spectral_cache[spec_key] = spec_data
+
+        if need_build_handle:
+            if self._shader_src is None:
+                self._shader_src = _load_shader_source()
+            handle = _metal_backend.build_scene(
+                self._shader_src,
+                compiled_geom.meshes,
+                compiled_geom.inst_transforms,
+                compiled_geom.inst_normal_matrices,
+                compiled_geom.inst_meta,
+                compiled_geom.mat_types,
+                compiled_geom.mat_roughness,
+                spec_data.mat_nk_offsets,
+                spec_data.nk_table,
+                compiled_geom.plasma,
+            )
+            self._geom_cache[compiled_geom.topology_key] = (handle, compiled_geom)
+
+        active_tag = ("spec", spec_key)
+        if self._active_channel_key.get(topo_key) != active_tag:
+            if self._spectral_shader_src is None:
+                self._spectral_shader_src = _load_spectral_shader_source()
+            _metal_backend.upload_spectral_data(
+                handle,
+                self._spectral_shader_src,
+                spec_data.mat_nk_offsets,
+                spec_data.nk_table,
+                spec_data.plasma_spectral,
+            )
+            self._active_channel_key[topo_key] = active_tag
+
+        return handle, spec_data
+
+    def _prepare_scene_for_optical(
+        self, world, min_wl: float, max_wl: float
+    ) -> Tuple[object, CompiledGPUScene, CompiledOpticalSlice]:
+        topo_key = _world_topology_key(world)
+        geom_entry = self._geom_cache.get(topo_key)
+        need_build_handle = False
+        if geom_entry is None:
+            compiled_geom = self._compiler.compile_geometry(world)
+            need_build_handle = True
+            handle = None
+        else:
+            handle, compiled_geom = geom_entry
+
+        if compiled_geom.plasma_material is not None:
+            raise UnsupportedGPUSceneError(
+                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial volumes "
+                "with Dielectric/RGB pipelines."
+            )
+
+        slice_key = (topo_key, float(min_wl), float(max_wl))
+        opt_slice = self._optical_slice_cache.get(slice_key)
+        if opt_slice is None:
+            opt_slice = self._compiler.compile_optical_slice(compiled_geom, float(min_wl), float(max_wl))
+            self._optical_slice_cache[slice_key] = opt_slice
+
+        if need_build_handle:
+            if self._shader_src is None:
+                self._shader_src = _load_shader_source()
+            dummy_nk_off = np.zeros(len(compiled_geom.materials), dtype=np.uint32)
+            dummy_nk_tbl = np.zeros((1, 2), dtype=np.float32)
+            handle = _metal_backend.build_scene(
+                self._shader_src,
+                compiled_geom.meshes,
+                compiled_geom.inst_transforms,
+                compiled_geom.inst_normal_matrices,
+                compiled_geom.inst_meta,
+                compiled_geom.mat_types,
+                compiled_geom.mat_roughness,
+                dummy_nk_off,
+                dummy_nk_tbl,
+                None,
+            )
+            self._geom_cache[compiled_geom.topology_key] = (handle, compiled_geom)
+
+        active_tag = ("opt", slice_key)
+        if self._active_channel_key.get(topo_key) != active_tag:
+            if self._optical_shader_src is None:
+                self._optical_shader_src = _load_optical_shader_source()
+            imp_arg = (
+                compiled_geom.importance_spheres
+                if topo_key not in self._optical_imp_uploaded
+                else None
+            )
+            _metal_backend.upload_optical_data(
+                handle,
+                self._optical_shader_src,
+                imp_arg,
+                opt_slice.mat_types,
+                opt_slice.mat_flags,
+                opt_slice.mat_params,
+            )
+            self._optical_imp_uploaded.add(topo_key)
+            self._active_channel_key[topo_key] = active_tag
+
+        return handle, compiled_geom, opt_slice
+
+    def _prepare_scene_for_optical_spectrum(
+        self, world, min_wl: float, max_wl: float, n_bins: int, sens: float, xyz_weights_f32: np.ndarray
+    ) -> Tuple[object, CompiledGPUScene, CompiledOpticalSpectrum]:
+        topo_key = _world_topology_key(world)
+        geom_entry = self._geom_cache.get(topo_key)
+        need_build_handle = False
+        if geom_entry is None:
+            compiled_geom = self._compiler.compile_geometry(world)
+            need_build_handle = True
+            handle = None
+        else:
+            handle, compiled_geom = geom_entry
+
+        if compiled_geom.plasma_material is not None:
+            raise UnsupportedGPUSceneError(
+                "Optical/RGB dispersive GPU kernel does not currently combine PlasmaMaterial volumes "
+                "with Dielectric/RGB pipelines."
+            )
+
+        spec_key = (topo_key, float(min_wl), float(max_wl), int(n_bins))
+        opt_spec = self._optical_spectrum_cache.get(spec_key)
+        if opt_spec is None:
+            opt_spec = self._compiler.compile_optical_spectrum(
+                compiled_geom, float(min_wl), float(max_wl), int(n_bins)
+            )
+            self._optical_spectrum_cache[spec_key] = opt_spec
+
+        if need_build_handle:
+            if self._shader_src is None:
+                self._shader_src = _load_shader_source()
+            dummy_nk_off = np.zeros(len(compiled_geom.materials), dtype=np.uint32)
+            dummy_nk_tbl = np.zeros((1, 2), dtype=np.float32)
+            handle = _metal_backend.build_scene(
+                self._shader_src,
+                compiled_geom.meshes,
+                compiled_geom.inst_transforms,
+                compiled_geom.inst_normal_matrices,
+                compiled_geom.inst_meta,
+                compiled_geom.mat_types,
+                compiled_geom.mat_roughness,
+                dummy_nk_off,
+                dummy_nk_tbl,
+                None,
+            )
+            self._geom_cache[compiled_geom.topology_key] = (handle, compiled_geom)
+
+        active_tag = ("opt_hero4", spec_key, float(sens))
+        if self._active_channel_key.get(topo_key) != active_tag:
+            if self._optical_shader_src is None:
+                self._optical_shader_src = _load_optical_shader_source()
+            imp_arg = (
+                compiled_geom.importance_spheres
+                if topo_key not in self._optical_imp_uploaded
+                else None
+            )
+            _metal_backend.upload_optical_spectrum(
+                handle,
+                self._optical_shader_src,
+                imp_arg,
+                opt_spec.mat_meta,
+                opt_spec.mat_spec_params,
+                xyz_weights_f32,
+            )
+            self._optical_imp_uploaded.add(topo_key)
+            self._active_channel_key[topo_key] = active_tag
+
+        return handle, compiled_geom, opt_spec
+
+    def _get_tasks_coords_u32(self, tasks) -> np.ndarray:
+        key = (id(tasks), len(tasks))
+        if self._tasks_cache_key == key and self._tasks_cache_arr is not None:
+            return self._tasks_cache_arr
+        arr = np.ascontiguousarray(tasks, dtype=np.uint32)
+        self._tasks_cache_key = key
+        self._tasks_cache_arr = arr
+        return arr
+
+    def _make_seed(self, slice_id: int) -> int:
+        if int(slice_id) == 0:
+            self._pass_counter += 1
+        if self.seed is not None:
+            return (
+                int(self.seed)
+                + int(self._pass_counter) * 1013904223
+                + int(slice_id) * 2654435761
+            ) & 0xFFFFFFFF
+        return int.from_bytes(os.urandom(4), "little")
+
+    def _deduplicate_filters(self, pipelines, slice_id: int, is_0d: bool):
+        unique_filters: List[np.ndarray] = []
+        filter_key_to_idx: Dict[bytes, int] = {}
+        pipe_to_chan: List[int] = []
+        filter_keys: List[bytes] = []
+
+        extract_fn = extract_power_pipeline0d_filter if is_0d else extract_power_pipeline_filter
+        for pipe in pipelines:
+            fw = extract_fn(pipe, slice_id)
+            fkey = fw.tobytes()
+            if fkey not in filter_key_to_idx:
+                filter_key_to_idx[fkey] = len(unique_filters)
+                unique_filters.append(fw)
+                filter_keys.append(fkey)
+            pipe_to_chan.append(filter_key_to_idx[fkey])
+
+        return unique_filters, tuple(filter_keys), pipe_to_chan
+
+    def run(
+        self,
+        tasks,
+        render,
+        update,
+        render_args=(),
+        render_kwargs=None,
+        update_args=(),
+        update_kwargs=None,
+    ):
+        render_kwargs = render_kwargs or {}
+        update_kwargs = update_kwargs or {}
+
+        observer = getattr(render, "__self__", None)
+        quiet = bool(getattr(observer, "quiet", False))
+
+        if not is_metal_available():
+            return self._fallback_or_raise(
+                "Apple Metal ray tracing is not available on this system.",
+                RuntimeError("Apple Metal ray tracing is not available on this system."),
+                tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                quiet=quiet,
+            )
+
+        is_pinhole = isinstance(observer, PinholeCamera)
+        is_fibre = isinstance(observer, FibreOptic)
+        is_sightline = isinstance(observer, SightLine)
+        is_0d = is_fibre or is_sightline
+
+        if not (is_pinhole or is_0d):
+            err = UnsupportedGPUSceneError(
+                f"MetalEngine supports PinholeCamera, FibreOptic, and SightLine "
+                f"(got {type(observer).__name__})."
+            )
+            return self._fallback_or_raise(
+                str(err), err,
+                tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                quiet=quiet,
+            )
+
+        pipelines = observer.pipelines
+        is_0d_spectral = False
+        is_0d_mono = False
+        is_pinhole_rgb = False
+        if is_pinhole:
+            is_pinhole_rgb = bool(pipelines) and any(isinstance(p, RGBPipeline2D) for p in pipelines)
+            valid_pipes = bool(pipelines) and all(
+                isinstance(p, (PowerPipeline2D, RGBPipeline2D)) for p in pipelines
+            )
+            expected_desc = "PowerPipeline2D / RadiancePipeline2D / RGBPipeline2D"
+        else:
+            is_0d_mono = bool(pipelines) and all(isinstance(p, PowerPipeline0D) for p in pipelines)
+            is_0d_spectral = bool(pipelines) and all(isinstance(p, SpectralPowerPipeline0D) for p in pipelines)
+            valid_pipes = is_0d_mono or is_0d_spectral
+            expected_desc = "PowerPipeline0D / RadiancePipeline0D / SpectralPowerPipeline0D / SpectralRadiancePipeline0D"
+
+        if not valid_pipes:
+            names = [type(p).__name__ for p in pipelines]
+            err = UnsupportedGPUSceneError(
+                f"MetalEngine supports {expected_desc} pipelines for {type(observer).__name__} "
+                f"(got {names})."
+            )
+            return self._fallback_or_raise(
+                str(err), err,
+                tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                quiet=quiet,
+            )
+
+        if len(render_args) < 2:
+            err = UnsupportedGPUSceneError("Unexpected render_args passed to MetalEngine.run().")
+            return self._fallback_or_raise(
+                str(err), err,
+                tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                quiet=quiet,
+            )
+
+        slice_id, template = render_args[0], render_args[1]
+        world = observer.root
+
+        to_world = observer.to_root()
+        origin = Point3D(0.0, 0.0, 0.0).transform(to_world)
+        right = Vector3D(1.0, 0.0, 0.0).transform(to_world)
+        up = Vector3D(0.0, 1.0, 0.0).transform(to_world)
+        forward = Vector3D(0.0, 0.0, 1.0).transform(to_world)
+
+        run_seed = self._make_seed(slice_id)
+        sens = float(observer.sensitivity)
+
+        if is_pinhole:
+            nx, ny = observer.pixels
+            max_pixels = max(nx, ny)
+            image_max_width = 2.0 * math.tan(math.pi / 180.0 * 0.5 * observer.fov)
+            image_delta = image_max_width / max_pixels
+            image_start_x = 0.5 * nx * image_delta
+            image_start_y = 0.5 * ny * image_delta
+
+            # Route RGBPipeline2D (or scenes with Dielectric / UniformSurfaceEmitter) to the
+            # dispersive optical Metal kernel (supports active task lists & RGBAdaptiveSampler2D).
+            use_optical_kernel = is_pinhole_rgb
+            if not use_optical_kernel:
+                topo_key = _world_topology_key(world)
+                cached = self._geom_cache.get(topo_key)
+                if cached is not None and cached[1].has_optical_materials:
+                    use_optical_kernel = True
+                elif cached is None:
+                    # Peek if any primitive has Dielectric or UniformSurfaceEmitter
+                    for prim in world.primitives:
+                        m_name = type(prim.material).__name__
+                        if m_name in ("Dielectric", "UniformSurfaceEmitter"):
+                            use_optical_kernel = True
+                            break
+
+            if use_optical_kernel:
+                if not tasks:
+                    return
+                coords_u32 = self._get_tasks_coords_u32(tasks)
+
+                # Fast-path: 4-bin Hero-Wavelength spectral tracing for RGBPipeline2D
+                # when total spectral_bins >= 4. Traces all 4 wavelengths per ray on
+                # non-dispersive surfaces and collapses unbiasedly on dispersive glass.
+                all_rgb = all(isinstance(p, RGBPipeline2D) for p in pipelines)
+                obs_bins = int(observer.spectral_bins)
+                if self.hero_wavelength and all_rgb and obs_bins >= 4:
+                    if int(slice_id) > 0:
+                        return
+                    w_min_full = float(observer.min_wavelength)
+                    w_max_full = float(observer.max_wavelength)
+                    dw_full = (w_max_full - w_min_full) / float(obs_bins)
+                    xyz_full = np.asarray(resample_ciexyz(w_min_full, w_max_full, obs_bins), dtype=np.float64)
+                    xyz_w_f32 = np.zeros((obs_bins, 4), dtype=np.float32)
+                    xyz_w_f32[:, :3] = (xyz_full * (dw_full * sens)).astype(np.float32)
+
+                    try:
+                        handle, _, _ = self._prepare_scene_for_optical_spectrum(
+                            world, w_min_full, w_max_full, obs_bins, sens, xyz_w_f32
+                        )
+                    except UnsupportedGPUSceneError as err:
+                        return self._fallback_or_raise(
+                            str(err), err,
+                            tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                            quiet=quiet,
+                        )
+
+                    # Each hero-4 ray evaluates 4 spectral bins simultaneously on non-dispersive paths.
+                    # For spectral_rays == 1: K=1 (traces observer.pixel_samples hero-4 rays across all obs_bins).
+                    # For spectral_rays >= 4 (e.g. prism.py with 32): K=spectral_rays//4 gives identical
+                    # non-dispersive bin coverage with 4x fewer primary rays.
+                    k_mult = max(1, int(observer.spectral_rays) // 4)
+                    hero_spp = int(observer.pixel_samples) * k_mult
+                    opt_cam_hero = {
+                        "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                        "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                        "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                        "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                        "image_start_x": float(image_start_x),
+                        "image_start_y": float(image_start_y),
+                        "image_delta": float(image_delta),
+                        "sensitivity": sens,
+                        "spp": hero_spp,
+                        "max_depth": int(template.max_depth),
+                        "extinction_min_depth": int(template.extinction_min_depth),
+                        "extinction_prob": float(template.extinction_prob),
+                        "importance_sampling": 1 if template.importance_sampling else 0,
+                        "important_path_weight": float(template.important_path_weight),
+                        "seed": run_seed,
+                    }
+                    mean_xyz, var_xyz, total_rays_hero = _metal_backend.render_pinhole_optical_hero4(
+                        handle, opt_cam_hero, coords_u32, min(self.batch_spp, 32), 65536
+                    )
+                    var_scale = 1.0 / float(k_mult)
+                    for pipe in pipelines:
+                        bulk_update_rgb_pipeline_2d_xyz(pipe, coords_u32, mean_xyz, var_xyz, var_scale)
+                    bulk_update_observer_stats(observer, int(total_rays_hero), len(tasks))
+                    return
+
+                n_bins = int(template.bins)
+                w_min = float(template.min_wavelength)
+                w_max = float(template.max_wavelength)
+                dw = (w_max - w_min) / float(n_bins)
+
+                xyz_table = (
+                    np.asarray(resample_ciexyz(w_min, w_max, n_bins), dtype=np.float64)
+                    if is_pinhole_rgb
+                    else None
+                )
+                power_filters = [
+                    extract_power_pipeline_filter(p, slice_id) if isinstance(p, PowerPipeline2D) else None
+                    for p in pipelines
+                ]
+
+                opt_cam_base = {
+                    "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                    "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                    "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                    "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                    "image_start_x": float(image_start_x),
+                    "image_start_y": float(image_start_y),
+                    "image_delta": float(image_delta),
+                    "sensitivity": sens,
+                    "spp": int(observer.pixel_samples),
+                    "max_depth": int(template.max_depth),
+                    "extinction_min_depth": int(template.extinction_min_depth),
+                    "extinction_prob": float(template.extinction_prob),
+                    "importance_sampling": 1 if template.importance_sampling else 0,
+                    "important_path_weight": float(template.important_path_weight),
+                    "seed": run_seed,
+                }
+
+                total_rays_all = 0
+                for b in range(n_bins):
+                    bw0 = w_min + b * dw
+                    bw1 = w_min + (b + 1) * dw
+                    try:
+                        handle, _, _ = self._prepare_scene_for_optical(world, bw0, bw1)
+                    except UnsupportedGPUSceneError as err:
+                        return self._fallback_or_raise(
+                            str(err), err,
+                            tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                            quiet=quiet,
+                        )
+                    opt_cam = dict(opt_cam_base)
+                    opt_cam["slice_id"] = int(slice_id) * 1024 + b
+                    mean_1d, var_1d, b_rays = _metal_backend.render_pinhole_optical_mono(
+                        handle, opt_cam, coords_u32, min(self.batch_spp, 32), 65536
+                    )
+                    total_rays_all += int(b_rays)
+
+                    for pipe, pfilt in zip(pipelines, power_filters):
+                        if isinstance(pipe, RGBPipeline2D):
+                            sc = dw * sens
+                            bulk_update_rgb_pipeline_2d(
+                                pipe,
+                                coords_u32,
+                                mean_1d,
+                                var_1d,
+                                float(xyz_table[b, 0]) * sc,
+                                float(xyz_table[b, 1]) * sc,
+                                float(xyz_table[b, 2]) * sc,
+                            )
+                        else:
+                            p_sc = float(pfilt[b]) * dw * (1.0 if isinstance(pipe, RadiancePipeline2D) else sens)
+                            bulk_update_power_pipeline_2d_coords(pipe, coords_u32, mean_1d, var_1d, p_sc)
+
+                bulk_update_observer_stats(observer, total_rays_all, len(tasks))
+                return
+
+            unique_filters, filter_keys, pipe_to_chan = self._deduplicate_filters(pipelines, slice_id, False)
+            try:
+                handle, chan_data = self._prepare_scene_and_channels(world, template, unique_filters, filter_keys)
+            except UnsupportedGPUSceneError as err:
+                return self._fallback_or_raise(
+                    str(err), err,
+                    tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                    quiet=quiet,
+                )
+
+            cam_dict = {
+                "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+                "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+                "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+                "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+                "image_start_x": float(image_start_x),
+                "image_start_y": float(image_start_y),
+                "image_delta": float(image_delta),
+                "sensitivity": sens,
+                "nx": int(nx),
+                "ny": int(ny),
+                "spp": int(observer.pixel_samples),
+                "max_depth": int(template.max_depth),
+                "extinction_min_depth": int(template.extinction_min_depth),
+                "extinction_prob": float(template.extinction_prob),
+                "n_channels": int(chan_data.n_channels),
+                "output_mode": int(chan_data.output_mode),
+                "seed": run_seed,
+            }
+
+            eff_batch_spp = max(1, min(self.batch_spp, 524288 // max(1, nx * ny)))
+            mean_rad, var_rad, total_rays = _metal_backend.render_pinhole_power(
+                handle, cam_dict, chan_data.chan_scales, eff_batch_spp
+            )
+
+            is_full_frame = len(tasks) == nx * ny
+            mask_tasks = None if is_full_frame else tasks
+
+            for pipe, ch_idx in zip(pipelines, pipe_to_chan):
+                if mean_rad.ndim == 2:
+                    m_arr = mean_rad
+                    v_arr = var_rad
+                else:
+                    m_arr = np.ascontiguousarray(mean_rad[:, :, ch_idx], dtype=np.float64)
+                    v_arr = np.ascontiguousarray(var_rad[:, :, ch_idx], dtype=np.float64)
+
+                if not isinstance(pipe, RadiancePipeline2D) and sens != 1.0:
+                    m_arr = np.ascontiguousarray(m_arr * sens, dtype=np.float64)
+                    v_arr = np.ascontiguousarray(v_arr * (sens * sens), dtype=np.float64)
+
+                bulk_update_power_pipeline_2d(pipe, m_arr, v_arr, mask_tasks)
+
+            bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+            return
+
+        # 0D Observer path (FibreOptic / SightLine)
+        total_samples = int(sum(t[0] for t in tasks))
+        if total_samples <= 0:
+            return
+
+        if is_fibre:
+            obs_type = OBS_FIBREOPTIC
+            fibre_radius = float(observer.radius)
+            fibre_cos_max = float(math.cos(math.radians(observer.acceptance_angle)))
+        else:
+            obs_type = OBS_SIGHTLINE
+            fibre_radius = 0.0
+            fibre_cos_max = 1.0
+
+        obs_base = {
+            "origin": np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+            "right": np.array([right.x, right.y, right.z], dtype=np.float32),
+            "up": np.array([up.x, up.y, up.z], dtype=np.float32),
+            "forward": np.array([forward.x, forward.y, forward.z], dtype=np.float32),
+            "fibre_radius": fibre_radius,
+            "fibre_cos_max": fibre_cos_max,
+            "sensitivity": sens,
+            "total_samples": total_samples,
+            "max_depth": int(template.max_depth),
+            "extinction_min_depth": int(template.extinction_min_depth),
+            "extinction_prob": float(template.extinction_prob),
+            "obs_type": obs_type,
+            "seed": run_seed,
+        }
+
+        # Path A: Full high-resolution spectral pipelines (Spectrometer / SpectralRadiance0D / SpectralPower0D)
+        if is_0d_spectral:
+            try:
+                handle, spec_data = self._prepare_scene_and_spectral(world, template)
+            except UnsupportedGPUSceneError as err:
+                return self._fallback_or_raise(
+                    str(err), err,
+                    tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                    quiet=quiet,
+                )
+
+            spec_obs_dict = dict(obs_base)
+            spec_obs_dict["bins"] = int(spec_data.bins)
+            spec_obs_dict["min_wavelength"] = float(spec_data.min_wavelength)
+            spec_obs_dict["max_wavelength"] = float(spec_data.max_wavelength)
+
+            mean_spec, var_spec, total_rays = _metal_backend.render_observer0d_spectral(
+                handle, spec_obs_dict, None, min(self.batch_samples_0d, 4096)
+            )
+
+            for pipe in pipelines:
+                if isinstance(pipe, SpectralRadiancePipeline0D) or sens == 1.0:
+                    pipe.update(slice_id, (mean_spec, var_spec), total_samples)
+                else:
+                    pipe.update(
+                        slice_id,
+                        (
+                            np.ascontiguousarray(mean_spec * sens, dtype=np.float64),
+                            np.ascontiguousarray(var_spec * (sens * sens), dtype=np.float64),
+                        ),
+                        total_samples,
+                    )
+
+            bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+            return
+
+        # Path B: Filtered 0D pipelines (Polychromator / RadiancePipeline0D / PowerPipeline0D)
+        # Try fast collapsed multi-channel path first; if Doppler/Zeeman or broadband wall variation
+        # requires full spectral resolution, automatically upgrade to the Phase 2 spectral kernel!
+        unique_filters, filter_keys, pipe_to_chan = self._deduplicate_filters(pipelines, slice_id, True)
+        try:
+            handle, chan_data = self._prepare_scene_and_channels(world, template, unique_filters, filter_keys)
+            obs_dict = dict(obs_base)
+            obs_dict["n_channels"] = int(chan_data.n_channels)
+            obs_dict["output_mode"] = int(chan_data.output_mode)
+            mean_1d, var_1d, total_rays = _metal_backend.render_observer0d(
+                handle, obs_dict, chan_data.chan_scales, self.batch_samples_0d
+            )
+        except UnsupportedGPUSceneError:
+            # Automatically upgrade to full high-res spectral GPU kernel + exact filter projection
+            try:
+                handle, spec_data = self._prepare_scene_and_spectral(world, template)
+            except UnsupportedGPUSceneError as err:
+                return self._fallback_or_raise(
+                    str(err), err,
+                    tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
+                    quiet=quiet,
+                )
+
+            delta_wl = float(spec_data.max_wavelength - spec_data.min_wavelength) / float(spec_data.bins)
+            filter_matrix = np.ascontiguousarray(
+                np.stack([f * delta_wl for f in unique_filters], axis=0), dtype=np.float64
+            )
+            spec_obs_dict = dict(obs_base)
+            spec_obs_dict["bins"] = int(spec_data.bins)
+            spec_obs_dict["min_wavelength"] = float(spec_data.min_wavelength)
+            spec_obs_dict["max_wavelength"] = float(spec_data.max_wavelength)
+
+            mean_1d, var_1d, total_rays = _metal_backend.render_observer0d_spectral(
+                handle, spec_obs_dict, filter_matrix, min(self.batch_samples_0d, 4096)
+            )
+
+        for pipe, ch_idx in zip(pipelines, pipe_to_chan):
+            idx = 0 if len(mean_1d) == 1 else ch_idx
+            m_val = float(mean_1d[idx])
+            v_val = float(var_1d[idx])
+            if not isinstance(pipe, RadiancePipeline0D) and sens != 1.0:
+                m_val *= sens
+                v_val *= sens * sens
+            update_power_pipeline_0d(pipe, slice_id, m_val, v_val, total_samples)
+
+        bulk_update_observer_stats(observer, int(total_rays), len(tasks))
+
+    def observe_chords(self, observers) -> None:
+        """
+        Observe a fan/array of 0D ``FibreOptic`` and/or ``SightLine`` observers
+        in batched Metal GPU dispatches (all compatible chords in a single
+        command buffer + GPU-side per-chord reduction).
+
+        Populates every observer's pipelines identically to calling
+        ``for obs in observers: obs.observe()``, while avoiding per-chord
+        GPU pipeline drains and saturating high-core-count Apple Silicon GPUs
+        (M4 / M4 Pro / M4 Max).
+
+        Observers with incompatible settings or unsupported scenes fall back
+        transparently to ``obs.observe()`` when ``self.fallback=True``.
+        """
+        obs_list = list(observers)
+        if not obs_list:
+            return
+
+        if not is_metal_available():
+            if not self.fallback:
+                raise RuntimeError("Apple Metal ray tracing is not available on this system.")
+            for obs in obs_list:
+                obs.observe()
+            return
+
+        # Partition observers into compatible GPU fan groups
+        groups: Dict[Tuple, List] = {}
+        fallback_obs: List = []
+
+        for obs in obs_list:
+            if not isinstance(obs, (FibreOptic, SightLine)):
+                fallback_obs.append(obs)
+                continue
+            pipes = obs.pipelines
+            if not pipes:
+                fallback_obs.append(obs)
+                continue
+            is_spec = all(isinstance(p, SpectralPowerPipeline0D) for p in pipes)
+            is_mono = all(isinstance(p, PowerPipeline0D) for p in pipes)
+            if not (is_spec or is_mono):
+                fallback_obs.append(obs)
+                continue
+            world = obs.root
+            if world is None or type(world).__name__ != "World":
+                fallback_obs.append(obs)
+                continue
+            key = (
+                id(world),
+                float(obs.min_wavelength),
+                float(obs.max_wavelength),
+                int(obs.spectral_bins),
+                int(obs.spectral_rays),
+                int(obs.pixel_samples),
+                int(obs.ray_max_depth),
+                int(obs.ray_extinction_min_depth),
+                float(obs.ray_extinction_prob),
+                "spec" if is_spec else "mono",
+            )
+            groups.setdefault(key, []).append(obs)
+
+        for obs in fallback_obs:
+            if not self.fallback:
+                raise UnsupportedGPUSceneError(
+                    f"observe_chords() requires FibreOptic/SightLine with supported 0D pipelines "
+                    f"(got {type(obs).__name__})."
+                )
+            obs.observe()
+
+        for key, grp in groups.items():
+            obs0 = grp[0]
+            world = obs0.root
+            mode = key[-1]
+            total_samples = int(obs0.pixel_samples)
+            if total_samples <= 0:
+                continue
+
+            slices = obs0._slice_spectrum()
+            templates = obs0._generate_templates(slices)
+
+            # Pack chord geometries into float32[N_chords, 16]
+            n_chords = len(grp)
+            chords_arr = np.empty((n_chords, 16), dtype=np.float32)
+            sens_list = []
+            for k, obs in enumerate(grp):
+                to_w = obs.to_root()
+                orig = Point3D(0.0, 0.0, 0.0).transform(to_w)
+                rvec = Vector3D(1.0, 0.0, 0.0).transform(to_w)
+                uvec = Vector3D(0.0, 1.0, 0.0).transform(to_w)
+                fvec = Vector3D(0.0, 0.0, 1.0).transform(to_w)
+                s_val = float(obs.sensitivity)
+                sens_list.append(s_val)
+                if isinstance(obs, FibreOptic):
+                    rad = float(obs.radius)
+                    cmax = float(math.cos(math.radians(obs.acceptance_angle)))
+                    type_f = 1.0
+                else:
+                    rad = 0.0
+                    cmax = 1.0
+                    type_f = 0.0
+                chords_arr[k] = (
+                    orig.x, orig.y, orig.z, rad,
+                    rvec.x, rvec.y, rvec.z, cmax,
+                    uvec.x, uvec.y, uvec.z, type_f,
+                    fvec.x, fvec.y, fvec.z, s_val,
+                )
+
+            # Verify scene compatibility before initialising pipelines
+            prepared_slices = []
+            try:
+                for slice_id, template in enumerate(templates):
+                    handle, spec_data = self._prepare_scene_and_spectral(world, template)
+                    prepared_slices.append((slice_id, template, handle, spec_data))
+            except UnsupportedGPUSceneError as err:
+                if not self.fallback:
+                    raise
+                warnings.warn(
+                    f"MetalEngine.observe_chords falling back to per-chord observe(): {err}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                for obs in grp:
+                    obs.observe()
+                continue
+
+            for obs in grp:
+                obs._initialise_pipelines(
+                    obs.min_wavelength, obs.max_wavelength, obs.spectral_bins, slices, obs.quiet
+                )
+
+            for slice_id, template, handle, spec_data in prepared_slices:
+                run_seed = self._make_seed(slice_id)
+                spec_obs_dict = {
+                    "total_samples": total_samples,
+                    "bins": int(spec_data.bins),
+                    "min_wavelength": float(spec_data.min_wavelength),
+                    "max_wavelength": float(spec_data.max_wavelength),
+                    "max_depth": int(template.max_depth),
+                    "extinction_min_depth": int(template.extinction_min_depth),
+                    "extinction_prob": float(template.extinction_prob),
+                    "seed": run_seed,
+                }
+
+                if mode == "spec":
+                    mean_all, var_all, _rays_all = _metal_backend.render_fan_spectral(
+                        handle, chords_arr, spec_obs_dict, None, min(self.batch_samples_0d, 4096)
+                    )
+                    for k, obs in enumerate(grp):
+                        s_val = sens_list[k]
+                        mk = np.ascontiguousarray(mean_all[k], dtype=np.float64)
+                        vk = np.ascontiguousarray(var_all[k], dtype=np.float64)
+                        for pipe in obs.pipelines:
+                            if isinstance(pipe, SpectralRadiancePipeline0D) or s_val == 1.0:
+                                pipe.update(slice_id, (mk, vk), total_samples)
+                            else:
+                                pipe.update(
+                                    slice_id,
+                                    (
+                                        np.ascontiguousarray(mk * s_val, dtype=np.float64),
+                                        np.ascontiguousarray(vk * (s_val * s_val), dtype=np.float64),
+                                    ),
+                                    total_samples,
+                                )
+                else:
+                    # Deduplicate filters across all chords in the fan
+                    all_pipes = []
+                    chord_pipe_slices = []
+                    cursor = 0
+                    for obs in grp:
+                        ps = list(obs.pipelines)
+                        all_pipes.extend(ps)
+                        chord_pipe_slices.append((cursor, cursor + len(ps)))
+                        cursor += len(ps)
+                    unique_filters, _fkeys, pipe_to_chan = self._deduplicate_filters(all_pipes, slice_id, True)
+                    delta_wl = float(spec_data.max_wavelength - spec_data.min_wavelength) / float(spec_data.bins)
+                    filter_matrix = np.ascontiguousarray(
+                        np.stack([f * delta_wl for f in unique_filters], axis=0), dtype=np.float64
+                    )
+                    mean_all, var_all, _rays_all = _metal_backend.render_fan_spectral(
+                        handle, chords_arr, spec_obs_dict, filter_matrix, min(self.batch_samples_0d, 4096)
+                    )
+                    for k, obs in enumerate(grp):
+                        s_val = sens_list[k]
+                        p0, p1 = chord_pipe_slices[k]
+                        for pipe, ch_idx in zip(obs.pipelines, pipe_to_chan[p0:p1]):
+                            m_val = float(mean_all[k, ch_idx])
+                            v_val = float(var_all[k, ch_idx])
+                            if not isinstance(pipe, RadiancePipeline0D) and s_val != 1.0:
+                                m_val *= s_val
+                                v_val *= s_val * s_val
+                            update_power_pipeline_0d(pipe, slice_id, m_val, v_val, total_samples)
+
+            for obs in grp:
+                obs._finalise_pipelines()

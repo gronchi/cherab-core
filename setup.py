@@ -6,7 +6,17 @@ from pathlib import Path
 import multiprocessing
 import numpy
 from setuptools import setup, find_namespace_packages, Extension
+from setuptools.command.build_ext import build_ext as _build_ext
 from Cython.Build import cythonize
+
+
+class BuildExt(_build_ext):
+    """Allow compiling Objective-C++ (.mm) extensions on macOS."""
+
+    def build_extensions(self):
+        if sys.platform == "darwin" and ".mm" not in self.compiler.src_extensions:
+            self.compiler.src_extensions.append(".mm")
+        super().build_extensions()
 
 multiprocessing.set_start_method('fork')
 
@@ -75,6 +85,20 @@ extensions = cythonize(
     compiler_directives=cython_directives,
 )
 
+# Optional Apple Metal GPU ray-tracing backend (macOS only)
+if sys.platform == "darwin" and path.exists(path.join(setup_path, "cherab/core/gpu/metal_backend.mm")):
+    extensions.append(
+        Extension(
+            "cherab.core.gpu._metal_backend",
+            ["cherab/core/gpu/metal_backend.mm"],
+            include_dirs=compilation_includes,
+            language="c++",
+            extra_compile_args=["-std=c++17", "-O3", "-fobjc-arc", "-ObjC++"],
+            extra_link_args=["-framework", "Metal", "-framework", "Foundation"],
+            define_macros=macros,
+        )
+    )
+
 # Include demos in a separate directory in the distribution as data_files.
 demo_parent_path = Path("share/cherab/demos/core")
 data_files = defaultdict(list)
@@ -130,13 +154,14 @@ setup(
     packages=find_namespace_packages(include=["cherab*"]),
     package_data={"": [
         "**/*.pyx", "**/*.pxd",  # Needed to build Cython extensions.
-        "**/*.json", "**/*.cl", "**/*.npy", "**/*.obj",  # Supplementary data
+        "**/*.json", "**/*.cl", "**/*.npy", "**/*.obj", "**/*.metal",  # Supplementary data
     ],
                   "cherab.core": ["VERSION"],  # Used to determine version at run time
     },
     data_files=data_files,
     zip_safe=False,
     ext_modules=extensions,
+    cmdclass={"build_ext": BuildExt},
     options=dict(
         build_ext={"parallel": num_processes},
     ),
