@@ -7,7 +7,7 @@ from raysect.optical import World
 from raysect.optical.observer import PinholeCamera
 
 from cherab.core import Beam
-from cherab.core.gpu import MetalEngine, is_metal_available
+from cherab.core.gpu import GPUEngine, is_gpu_available
 from cherab.core.math import sample3d
 from cherab.core.atomic import hydrogen, deuterium, carbon, Line
 from cherab.core.model import SingleRayAttenuator, BeamCXLine
@@ -146,8 +146,8 @@ camera = PinholeCamera((128, 128), parent=world, transform=translate(1.25, -3.5,
 camera.spectral_rays = 1
 camera.spectral_bins = 15
 camera.pixel_samples = 50
-if is_metal_available():
-    camera.render_engine = MetalEngine()
+if is_gpu_available():
+    camera.render_engine = GPUEngine()
 
 plt.ion()
 camera.observe()

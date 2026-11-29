@@ -1,3 +1,8 @@
 [build-system]
-requires = ["setuptools>=62.3", "numpy", "cython~=3.1", "raysect==0.9.1.*"]
+requires = [
+    "setuptools>=62.3",
+    "numpy>=2.0",
+    "cython~=3.1",
+    "raysect @ git+https://github.com/gronchi/raysect.git@feature/raytracing-optimizations",
+]
 build-backend="setuptools.build_meta"

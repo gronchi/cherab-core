@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 // Must match plasma_trace.metal byte-for-byte
@@ -212,6 +213,7 @@ struct ReduceSpectraParams {
 };
 
 struct MetalSceneHandle {
+    pid_t                        creator_pid = getpid();
     id<MTLDevice>                device = nil;
     id<MTLCommandQueue>          queue = nil;
     id<MTLComputePipelineState>  pso_pinhole_mono = nil;
@@ -303,12 +305,31 @@ struct MetalSceneHandle {
 static const char *kMetalSceneCapsuleName = "cherab.core.gpu.MetalScene";
 
 static void metal_scene_destructor(PyObject *capsule) {
+    auto *h = static_cast<MetalSceneHandle *>(
+        PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName)
+    );
+    // Never release Metal/Objective-C handles inherited across fork() in a child process.
+    if (!h || h->creator_pid != getpid()) {
+        return;
+    }
     @autoreleasepool {
-        auto *h = static_cast<MetalSceneHandle *>(
-            PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName)
-        );
         delete h;
     }
+}
+
+static MetalSceneHandle *get_metal_scene_handle(PyObject *capsule) {
+    auto *h = static_cast<MetalSceneHandle *>(
+        PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName)
+    );
+    if (!h) return nullptr;
+    if (h->creator_pid != getpid()) {
+        PyErr_SetString(
+            PyExc_RuntimeError,
+            "MetalScene handle was created in a parent process and cannot be used after fork()."
+        );
+        return nullptr;
+    }
+    return h;
 }
 
 static id<MTLBuffer> make_shared_buffer(id<MTLDevice> device, const void *data, size_t nbytes) {
@@ -759,7 +780,7 @@ static PyObject *py_update_channels(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     @autoreleasepool {
@@ -832,7 +853,7 @@ static PyObject *py_render_pinhole_power(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     PyArrayObject *cs_arr = as_contig(scale_obj, NPY_FLOAT32);
@@ -1001,7 +1022,7 @@ static PyObject *py_render_observer0d(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     PyArrayObject *cs_arr = as_contig(scale_obj, NPY_FLOAT32);
@@ -1150,7 +1171,7 @@ static PyObject *py_upload_spectral_data(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     @autoreleasepool {
@@ -1554,7 +1575,7 @@ static PyObject *py_render_observer0d_spectral(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h || !h->pso_obs0d_spectral) {
         PyErr_SetString(PyExc_RuntimeError, "Spectral Metal pipeline not initialized; call upload_spectral_data first.");
         return nullptr;
@@ -1629,7 +1650,7 @@ static PyObject *py_render_fan_spectral(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h || !h->pso_obs0d_spectral) {
         PyErr_SetString(PyExc_RuntimeError, "Spectral Metal pipeline not initialized; call upload_spectral_data first.");
         return nullptr;
@@ -1710,7 +1731,7 @@ static PyObject *py_render_pinhole_spectral(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h || !h->pso_pinhole_spectral || !h->pso_reduce_spectra || !h->pso_reduce_spectra_filtered) {
         PyErr_SetString(PyExc_RuntimeError, "Spectral Metal pipeline not initialized; call upload_spectral_data first.");
         return nullptr;
@@ -2064,7 +2085,7 @@ static PyObject *py_upload_optical_data(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     @autoreleasepool {
@@ -2122,7 +2143,7 @@ static PyObject *py_render_pinhole_optical_mono(PyObject *self, PyObject *args) 
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h || !h->pso_pinhole_optical_mono || !h->buf_opt_materials) {
         PyErr_SetString(PyExc_RuntimeError, "Optical Metal pipeline not initialized; call upload_optical_data first.");
         return nullptr;
@@ -2308,7 +2329,7 @@ static PyObject *py_upload_optical_spectrum(PyObject *self, PyObject *args) {
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h) return nullptr;
 
     @autoreleasepool {
@@ -2360,7 +2381,7 @@ static PyObject *py_render_pinhole_optical_hero4(PyObject *self, PyObject *args)
         return nullptr;
     }
 
-    auto *h = static_cast<MetalSceneHandle *>(PyCapsule_GetPointer(capsule, kMetalSceneCapsuleName));
+    auto *h = get_metal_scene_handle(capsule);
     if (!h || !h->pso_pinhole_optical_hero4 || !h->buf_opt_spec_params || !h->buf_opt_xyz_weights) {
         PyErr_SetString(PyExc_RuntimeError, "Hero-wavelength optical Metal pipeline not initialized; call upload_optical_spectrum first.");
         return nullptr;

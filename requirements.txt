@@ -2,4 +2,4 @@ cython~=3.1
 numpy>=2.0
 scipy
 matplotlib
-raysect==0.9.1.*
+raysect @ git+https://github.com/gronchi/raysect.git@feature/raytracing-optimizations

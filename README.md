@@ -12,66 +12,71 @@ for guidance on using the code.
 Installation
 ------------
 
-Cherab is a large code framework consisting of a core package and feature
-packages. Users will generally install the core package and the specific
-feature packages they need for their work. For example, users working on the
-JET tokamak will require the `cherab-core` package, and the `cherab-jet`
-package.
+Cherab is a modular framework consisting of a core package (`cherab-core`) and
+optional feature packages (e.g. `cherab-solps`, `cherab-openadas`). Both
+**Linux** and **macOS** (including Apple Silicon) are supported on Python >= 3.9
+with NumPy >= 2.0 and Cython ~= 3.1.
 
-Unless developing new code for a cherab package, most users should clone the
-master branch. When developing new features for cherab, the development branch
-should be used as the base.
+### Installing This Branch
 
-All cherab packages are standard python packages and basic installation is
-achieved with:
+This `feature/raytracing-optimizations` branch includes CPU ray-tracing
+optimizations as well as optional GPU ray-tracing backends (Apple Metal on macOS
+and NVIDIA CUDA on Linux) and depends on the matching `raysect` fork branch:
 
-```
-pip install cherab
+```bash
+pip install "git+https://github.com/gronchi/cherab-core.git@feature/raytracing-optimizations"
 ```
 
-This will compile the Cherab cython extensions and install the package. If you
-don't have administrator access to install the package, add the `--user` flag
-to the above line to install the package under your own user account.
-Alternatively, consider creating a [virtual environment](https://docs.python.org/3/tutorial/venv.html)
-and installing `cherab` in the environment.
+*(Upstream stable releases without these branch features remain available via
+`pip install cherab` or `conda install -c conda-forge cherab`.)*
 
-Cherab can also be installed with conda from the conda-forge channel:
+### Building from Source (Developers)
 
-```sh
-conda install --channel conda-forge cherab
+Clone the repository inside a virtual or conda environment, install the build
+dependencies (including the matching `raysect` branch), and build locally:
+
+```bash
+git clone -b feature/raytracing-optimizations https://github.com/gronchi/cherab-core.git
+cd cherab-core
+pip install -r requirements.txt
+pip install --no-build-isolation --no-deps -e .
 ```
 
-When developing cherab it is usually preferred that the packages be installed
-in "editable" mode. Clone this repository and change directory to the root of
-the repository, then run:
+After modifying Cython (`.pyx`/`.pxd`), Metal (`.mm`), or CUDA (`.cu`/`.cuh`)
+sources, rebuild with:
 
+```bash
+pip install --no-build-isolation --no-deps -e .
 ```
-pip install -e .
+
+Compilation runs in parallel using all available CPU cores by default; override
+this with `CHERAB_NCPU=<N>`.
+
+As all Cherab add-on packages depend on `cherab-core`, install `cherab-core`
+before building namespace submodules such as `cherab-solps`.
+
+### GPU Acceleration (Apple Metal & NVIDIA CUDA)
+
+`setup.py` automatically builds the native GPU backend when the platform
+toolchain is present:
+
+- **macOS (Apple Silicon / Metal)**: automatically compiles
+  `cherab.core.gpu._metal_backend` using the system Metal framework.
+- **Linux (NVIDIA CUDA)**: automatically detects `nvcc` (via `CUDA_HOME`,
+  `CUDA_PATH`, `CUDA_ROOT`, `PATH`, or `/usr/local/cuda`) and compiles
+  `cherab.core.gpu._cuda_backend`.
+  - Override target GPU architectures with e.g. `CHERAB_CUDA_ARCH=80,86,89`.
+  - Disable CUDA compilation with `CHERAB_DISABLE_CUDA=1`.
+
+Use `GPUEngine` in observers to automatically select the available GPU backend
+(with transparent CPU fallback via `MulticoreEngine` for unsupported scenes):
+
+```python
+from cherab.core.gpu import GPUEngine, is_gpu_available
+
+if is_gpu_available():
+    camera.render_engine = GPUEngine()
 ```
-
-This will cause the original installation folder to be added to the site-package
-path. Modifications to the code will therefore be visible to python next time
-the code is imported. A virtual environment or the ``--user`` flag should be
-used if you do not have administrative permission for your python installation.
-If you make any changes to Cython files you will need to run `./dev/build.sh` to
-rebuild the relevant files.
-
-As all the Cherab packages are dependent on the ``cherab-core`` package, this
-package must be installed first. Note that other packages may have their own
-inter-dependencies, see the specific package documentation for more information.
-
-Cherab is organised as a namespace package, where each of the submodules is
-installed in the same location as the core package. Any submodules using Cython
-with a build-time dependency on Cherab need to use a Cython version newer than
-3.0a5, due to a [bug](https://github.com/cython/cython/issues/2918) in how
-earlier versions of Cython handle namespaces.
-
-By default, pip will install from wheel archives on PyPI. If a binary wheel is not
-available for your version of Python, or if you are installing in editable mode
-for development, the package will be compiled locally on your machine. Compilation
-is done in parallel by default, using all available processors, but can be
-overridden by setting the environment variable `CHERAB_NCPU` to the number of
-processors to use.
 
 Governance
 ----------

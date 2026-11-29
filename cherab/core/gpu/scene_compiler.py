@@ -183,6 +183,89 @@ def _affine_to_3x4(mat: AffineMatrix3D) -> np.ndarray:
     )
 
 
+def _affine_key(mat: Optional[AffineMatrix3D]) -> Optional[Tuple[float, ...]]:
+    if mat is None:
+        return None
+    return (
+        mat[0, 0], mat[0, 1], mat[0, 2], mat[0, 3],
+        mat[1, 0], mat[1, 1], mat[1, 2], mat[1, 3],
+        mat[2, 0], mat[2, 1], mat[2, 2], mat[2, 3],
+    )
+
+
+def _primitive_geometry_key(prim) -> Tuple:
+    cls_name = type(prim).__name__
+    if hasattr(prim, "data") and isinstance(prim, Mesh):
+        data = prim.data
+        verts = data.vertices
+        tris = data.triangles
+        v_ends = (
+            (
+                float(verts[0, 0]), float(verts[0, 1]), float(verts[0, 2]),
+                float(verts[-1, 0]), float(verts[-1, 1]), float(verts[-1, 2]),
+            )
+            if len(verts) > 0
+            else ()
+        )
+        return (cls_name, id(data), verts.shape, tris.shape, bool(data.smoothing), id(data.vertex_normals), v_ends)
+    if cls_name == "Sphere":
+        return (cls_name, float(prim.radius))
+    if cls_name == "Cylinder":
+        return (cls_name, float(prim.radius), float(prim.height))
+    if cls_name == "Box":
+        lo, hi = prim.lower, prim.upper
+        return (
+            cls_name,
+            (float(lo.x), float(lo.y), float(lo.z)),
+            (float(hi.x), float(hi.y), float(hi.z)),
+        )
+    if cls_name == "Cone":
+        return (cls_name, float(prim.radius), float(prim.height))
+    if hasattr(prim, "primitive_a") and hasattr(prim, "primitive_b"):
+        pa = prim.primitive_a
+        pb = prim.primitive_b
+        return (
+            cls_name,
+            _primitive_geometry_key(pa),
+            _affine_key(pa.transform),
+            _primitive_geometry_key(pb),
+            _affine_key(pb.transform),
+        )
+    return (cls_name,)
+
+
+def world_topology_key(world) -> Tuple:
+    """
+    Build a fast cache key capturing scene topology, primitive world transforms,
+    primitive geometry parameters, and geometry-baked material properties.
+    """
+    topo_items = []
+    for prim in world.primitives:
+        mat = prim.material
+        mat_name = type(mat).__name__
+        tf_key = _affine_key(prim.to_root())
+        geom_key = _primitive_geometry_key(prim)
+        if mat_name == "PlasmaMaterial":
+            plasma_node = getattr(mat, "plasma", None)
+            p_tf_key = _affine_key(plasma_node.to_local()) if plasma_node is not None else None
+            topo_items.append(("plasma", id(prim), id(mat), tf_key, geom_key, p_tf_key))
+        elif mat_name == "BeamMaterial":
+            topo_items.append(("beam", id(prim), id(mat), tf_key, geom_key))
+        elif mat_name == "RadiationFunction":
+            topo_items.append(("radfunc", id(prim), id(mat), id(mat.radiation_function), tf_key, geom_key))
+        elif mat_name == "VolumeTransform" and type(mat.material).__name__ == "RadiationFunction":
+            vt_tf = mat.transform
+            vt_tf_key = _affine_key(vt_tf) if vt_tf is not None else _affine_key(_extract_volume_transform_inv(mat))
+            topo_items.append(
+                ("radfunc", id(prim), id(mat), id(mat.material), id(mat.material.radiation_function), tf_key, geom_key, vt_tf_key)
+            )
+        else:
+            rough = float(mat.roughness) if mat_name == "RoughConductor" else None
+            imp = float(getattr(mat, "importance", 0.0))
+            topo_items.append(("surf", id(prim), id(mat), tf_key, geom_key, rough, imp))
+    return tuple(topo_items)
+
+
 def _sample_lambert_albedo(mat: Lambert, min_wl: float, max_wl: float, bins: int) -> np.ndarray:
     """Extract Lambert spectral reflectivity [0, 1] across the slice using public Raysect API."""
     probe_world = World()
@@ -801,7 +884,7 @@ class GPUSceneCompiler:
             plasma_material=plasma_mat,
             plasma_cell_map=plasma_cell_map,
             beam_materials=beam_materials,
-            topology_key=tuple(topo_items),
+            topology_key=world_topology_key(world),
             radfunc_info=radfunc_info,
         )
 

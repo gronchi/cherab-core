@@ -4,18 +4,117 @@ import os
 import os.path as path
 from pathlib import Path
 import multiprocessing
+import re
+import shutil
+import subprocess
 import numpy
 from setuptools import setup, find_namespace_packages, Extension
 from setuptools.command.build_ext import build_ext as _build_ext
 from Cython.Build import cythonize
 
 
+def _find_cuda_toolkit():
+    """Detect NVIDIA CUDA toolkit (nvcc, include dir, lib dir, version) on Linux."""
+    if not sys.platform.startswith("linux") or os.environ.get("CHERAB_DISABLE_CUDA") == "1":
+        return None
+
+    nvcc_candidates = []
+    for env_var in ("CUDA_HOME", "CUDA_PATH", "CUDA_ROOT"):
+        root = os.environ.get(env_var)
+        if root:
+            nvcc_candidates.append(path.join(root, "bin", "nvcc"))
+    which_nvcc = shutil.which("nvcc")
+    if which_nvcc:
+        nvcc_candidates.append(which_nvcc)
+    nvcc_candidates.append("/usr/local/cuda/bin/nvcc")
+
+    nvcc_path = None
+    for cand in nvcc_candidates:
+        if cand and path.isfile(cand) and os.access(cand, os.X_OK):
+            nvcc_path = path.realpath(cand)
+            break
+    if not nvcc_path:
+        return None
+
+    cuda_root = path.dirname(path.dirname(nvcc_path))
+    include_dir = path.join(cuda_root, "include")
+    lib_dir = None
+    for rel in ("lib64", "targets/x86_64-linux/lib", "lib"):
+        cand_lib = path.join(cuda_root, rel)
+        if path.isdir(cand_lib) and (
+            path.exists(path.join(cand_lib, "libcudart.so"))
+            or path.exists(path.join(cand_lib, "libcudart_static.a"))
+        ):
+            lib_dir = cand_lib
+            break
+    if not lib_dir:
+        return None
+
+    # Parse CUDA release major.minor (e.g. "release 11.8")
+    ver_major, ver_minor = 11, 0
+    try:
+        out = subprocess.check_output([nvcc_path, "--version"], text=True, stderr=subprocess.STDOUT)
+        m = re.search(r"release\s+(\d+)\.(\d+)", out)
+        if m:
+            ver_major, ver_minor = int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+
+    return {
+        "nvcc": nvcc_path,
+        "include_dir": include_dir,
+        "lib_dir": lib_dir,
+        "version": (ver_major, ver_minor),
+    }
+
+
+def _cuda_gencode_args(cuda_version):
+    """Build nvcc -gencode flags (supports CHERAB_CUDA_ARCH=70,80 override)."""
+    env_arches = os.environ.get("CHERAB_CUDA_ARCH", "").strip()
+    if env_arches:
+        arches = [a.strip().replace("sm_", "") for a in env_arches.split(",") if a.strip()]
+    else:
+        arches = ["70", "75", "80", "86"]
+        if cuda_version >= (11, 8):
+            arches.extend(["89", "90"])
+
+    flags = []
+    for arch in arches:
+        flags.append(f"-gencode=arch=compute_{arch},code=sm_{arch}")
+    # Embed PTX for the highest arch for forward compatibility on newer GPUs
+    top_arch = arches[-1]
+    flags.append(f"-gencode=arch=compute_{top_arch},code=compute_{top_arch}")
+    return flags
+
+
+_CUDA_INFO = _find_cuda_toolkit()
+
+
 class BuildExt(_build_ext):
-    """Allow compiling Objective-C++ (.mm) extensions on macOS."""
+    """Allow compiling Objective-C++ (.mm) on macOS and CUDA (.cu) on Linux."""
 
     def build_extensions(self):
         if sys.platform == "darwin" and ".mm" not in self.compiler.src_extensions:
             self.compiler.src_extensions.append(".mm")
+
+        if _CUDA_INFO is not None:
+            if ".cu" not in self.compiler.src_extensions:
+                self.compiler.src_extensions.append(".cu")
+
+            nvcc = _CUDA_INFO["nvcc"]
+            orig_compile = self.compiler._compile
+
+            def _compile_with_nvcc(obj, src, ext, cc_args, extra_postargs, pp_opts):
+                if ext == ".cu":
+                    cmd = [nvcc, "-c", src, "-o", obj]
+                    cmd.extend(pp_opts)
+                    cmd.extend(extra_postargs)
+                    self.spawn(cmd)
+                else:
+                    orig_compile(obj, src, ext, cc_args, extra_postargs, pp_opts)
+
+            self.compiler._compile = _compile_with_nvcc
+
         super().build_extensions()
 
 multiprocessing.set_start_method('fork')
@@ -99,6 +198,31 @@ if sys.platform == "darwin" and path.exists(path.join(setup_path, "cherab/core/g
         )
     )
 
+# Optional NVIDIA CUDA GPU ray-tracing backend (Linux with nvcc)
+if _CUDA_INFO is not None and path.exists(path.join(setup_path, "cherab/core/gpu/cuda/cuda_backend.cu")):
+    cuda_compile_args = [
+        "-O3",
+        "-std=c++17",
+        "--compiler-options", "-fPIC,-Wno-unused-function",
+        *_cuda_gencode_args(_CUDA_INFO["version"]),
+    ]
+    extensions.append(
+        Extension(
+            "cherab.core.gpu._cuda_backend",
+            ["cherab/core/gpu/cuda/cuda_backend.cu"],
+            include_dirs=compilation_includes + [
+                _CUDA_INFO["include_dir"],
+                "cherab/core/gpu/cuda",
+            ],
+            library_dirs=[_CUDA_INFO["lib_dir"]],
+            libraries=["cudart"],
+            language="c++",
+            extra_compile_args=cuda_compile_args,
+            extra_link_args=[f"-Wl,-rpath,{_CUDA_INFO['lib_dir']}"],
+            define_macros=macros,
+        )
+    )
+
 # Include demos in a separate directory in the distribution as data_files.
 demo_parent_path = Path("share/cherab/demos/core")
 data_files = defaultdict(list)
@@ -128,6 +252,7 @@ setup(
         "Intended Audience :: Developers",
         "Natural Language :: English",
         "Operating System :: POSIX :: Linux",
+        "Operating System :: MacOS",
         "Programming Language :: Cython",
         "Programming Language :: Python :: 3",
         "Topic :: Scientific/Engineering :: Physics",
@@ -145,7 +270,7 @@ setup(
         "numpy>=2.0",
         "scipy",
         "matplotlib",
-        "raysect==0.9.1.*",
+        "raysect @ git+https://github.com/gronchi/raysect.git@feature/raytracing-optimizations",
     ],
     extras_require={
         # Running ./dev/build_docs.sh runs setup.py, which requires cython.
@@ -154,7 +279,7 @@ setup(
     packages=find_namespace_packages(include=["cherab*"]),
     package_data={"": [
         "**/*.pyx", "**/*.pxd",  # Needed to build Cython extensions.
-        "**/*.json", "**/*.cl", "**/*.npy", "**/*.obj", "**/*.metal",  # Supplementary data
+        "**/*.json", "**/*.cl", "**/*.npy", "**/*.obj", "**/*.metal", "**/*.cu", "**/*.cuh",  # Supplementary data
     ],
                   "cherab.core": ["VERSION"],  # Used to determine version at run time
     },

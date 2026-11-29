@@ -1,6 +1,13 @@
 #!/bin/bash
+set -euo pipefail
 
-CORES=`nproc --all`
+if command -v nproc >/dev/null 2>&1; then
+    CORES=$(nproc --all)
+elif command -v sysctl >/dev/null 2>&1; then
+    CORES=$(sysctl -n hw.ncpu)
+else
+    CORES=4
+fi
 
-echo "Rebuilding Cherab extension modules (in place)..."
-python setup.py build_ext -j$CORES --inplace $1 $2 $3 $4 $5
+echo "Rebuilding Cherab extension modules (in place, $CORES jobs)..."
+CHERAB_NCPU=$CORES python setup.py build_ext -j"$CORES" --inplace "$@"

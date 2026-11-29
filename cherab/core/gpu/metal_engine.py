@@ -14,6 +14,7 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ from raysect.optical.observer.pipeline.spectral.power import SpectralPowerPipeli
 from raysect.optical.observer.pipeline.spectral.radiance import SpectralRadiancePipeline0D, SpectralRadiancePipeline2D
 
 from cherab.core.gpu._scene_extract import (
+    bake_radfunc_emissivity,
     beam_state_key,
     bulk_update_observer_stats,
     bulk_update_power_pipeline_2d,
@@ -55,12 +57,18 @@ from cherab.core.gpu.scene_compiler import (
     CompiledSpectralData,
     GPUSceneCompiler,
     UnsupportedGPUSceneError,
+    world_topology_key,
 )
 
 try:
     from cherab.core.gpu import _metal_backend
 except ImportError:
     _metal_backend = None
+
+try:
+    from cherab.core.gpu import _cuda_backend
+except ImportError:
+    _cuda_backend = None
 
 
 _SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "plasma_trace.metal"
@@ -84,6 +92,32 @@ def metal_device_info() -> Optional[dict]:
     return _metal_backend.device_info()
 
 
+def is_cuda_available() -> bool:
+    """Return True if the native NVIDIA CUDA ray-tracing backend is available."""
+    return _cuda_backend is not None and bool(_cuda_backend.is_available())
+
+
+def cuda_device_info() -> Optional[dict]:
+    """Return a dict describing the active CUDA GPU, or None if unavailable."""
+    if _cuda_backend is None:
+        return None
+    return _cuda_backend.device_info()
+
+
+def is_gpu_available() -> bool:
+    """Return True if any native GPU ray-tracing backend (Metal or CUDA) is available."""
+    return is_metal_available() or is_cuda_available()
+
+
+def gpu_device_info() -> Optional[dict]:
+    """Return device info dict for the active GPU backend (Metal or CUDA), or None."""
+    if is_metal_available():
+        return metal_device_info()
+    if is_cuda_available():
+        return cuda_device_info()
+    return None
+
+
 def _load_shader_source() -> str:
     return _SHADER_PATH.read_text(encoding="utf-8")
 
@@ -96,24 +130,32 @@ def _load_optical_shader_source() -> str:
     return _OPTICAL_SHADER_PATH.read_text(encoding="utf-8")
 
 
-def _world_topology_key(world) -> Tuple:
-    topo_items = []
-    for prim in world.primitives:
-        mat = prim.material
-        mat_name = type(mat).__name__
-        if mat_name == "PlasmaMaterial":
-            topo_items.append(("plasma", id(prim), id(mat)))
-        elif mat_name == "BeamMaterial":
-            topo_items.append(("beam", id(prim), id(mat)))
-        elif mat_name == "RadiationFunction" or (
-            mat_name == "VolumeTransform" and type(mat.material).__name__ == "RadiationFunction"
-        ):
-            topo_items.append(("radfunc", id(prim), id(mat)))
-        elif hasattr(prim, "data"):
-            topo_items.append(("mesh", id(prim), id(prim.data), id(mat)))
-        else:
-            topo_items.append(("prim", id(prim), id(mat)))
-    return tuple(topo_items)
+_world_topology_key = world_topology_key
+
+
+def _radfunc_state_key(rf: Dict) -> Tuple:
+    """Fast content fingerprint for RadiationFunction backing data (catches in-place array edits)."""
+    f2d = rf["f2d"]
+    arr = getattr(f2d, "_grid_data", None)
+    if arr is None:
+        arr = getattr(f2d, "_triangle_data", None)
+    if arr is None:
+        for obj in (f2d, getattr(f2d, "_mesh", None)):
+            if obj is not None and hasattr(obj, "__getstate__"):
+                try:
+                    st = obj.__getstate__()
+                    if isinstance(st, tuple) and st and isinstance(st[0], np.ndarray):
+                        arr = st[0]
+                        break
+                except Exception:
+                    pass
+    if isinstance(arr, np.ndarray):
+        c_arr = np.ascontiguousarray(arr)
+        digest = hashlib.blake2b(memoryview(c_arr), digest_size=16).digest()
+        return (id(f2d), arr.shape, str(arr.dtype), digest)
+    vals = bake_radfunc_emissivity(f2d, rf["kd"], rf["cell_map"])
+    digest = hashlib.blake2b(memoryview(vals), digest_size=16).digest()
+    return (id(f2d), vals.shape, digest)
 
 
 class MetalEngine(RenderEngine):
@@ -155,6 +197,15 @@ class MetalEngine(RenderEngine):
         emission across narrow filters (default=False).
     """
 
+    _backend_name: str = "Metal"
+    _needs_shader_source: bool = True
+
+    def _resolve_backend(self):
+        return _metal_backend
+
+    def _is_backend_available(self) -> bool:
+        return self._backend is not None and bool(self._backend.is_available())
+
     def __init__(
         self,
         batch_spp: int = 64,
@@ -167,6 +218,7 @@ class MetalEngine(RenderEngine):
         allow_doppler_band_avg: bool = False,
         hero_wavelength: bool = True,
     ):
+        self._backend = self._resolve_backend()
         self.batch_spp = max(1, int(batch_spp))
         self.batch_samples_0d = max(256, int(batch_samples_0d))
         self.grid_dim = max(8, int(grid_dim))
@@ -177,9 +229,14 @@ class MetalEngine(RenderEngine):
         self.hero_wavelength = bool(hero_wavelength)
         self._fallback_engine = fallback_engine
         self._compiler = GPUSceneCompiler(grid_dim=self.grid_dim)
-        self._shader_src: Optional[str] = None
-        self._spectral_shader_src: Optional[str] = None
-        self._optical_shader_src: Optional[str] = None
+        if self._needs_shader_source:
+            self._shader_src: Optional[str] = None
+            self._spectral_shader_src: Optional[str] = None
+            self._optical_shader_src: Optional[str] = None
+        else:
+            self._shader_src = ""
+            self._spectral_shader_src = ""
+            self._optical_shader_src = ""
 
         # Level 1 cache: world topology -> (metal_handle, CompiledGPUScene)
         self._geom_cache: Dict[Tuple, Tuple[object, CompiledGPUScene]] = {}
@@ -194,13 +251,46 @@ class MetalEngine(RenderEngine):
         self._optical_imp_uploaded: set = set()
         # Track which channel/spectral key is currently uploaded in each metal handle
         self._active_channel_key: Dict[Tuple, Tuple] = {}
-        # Track last-baked beam state fingerprints to catch beam parameter mutations
+        # Track last-baked beam & RadiationFunction state fingerprints to catch in-place mutations
         self._beam_state_cache: Dict[Tuple, Tuple] = {}
+        self._radfunc_state_cache: Dict[Tuple, Tuple] = {}
+        # Track last topology key per world id so moved geometry evicts stale GPU handles
+        self._world_last_topo: Dict[int, Tuple] = {}
+        # Track owning PID to discard inherited GPU handles safely after fork()
+        self._pid: int = os.getpid()
         # Cache uint32 task coordinate array across spectral slices of the same observe() pass
         self._tasks_cache_key: Optional[Tuple[int, int]] = None
         self._tasks_cache_arr: Optional[np.ndarray] = None
         # Deterministic pass counter so repeated observe() passes with fixed seed stay independent
         self._pass_counter: int = 0
+
+    def _ensure_same_pid(self):
+        cur_pid = os.getpid()
+        if cur_pid != self._pid:
+            self.clear_cache()
+            self._pid = cur_pid
+
+    def _evict_topology_entry(self, old_key: Tuple):
+        self._geom_cache.pop(old_key, None)
+        self._active_channel_key.pop(old_key, None)
+        self._beam_state_cache.pop(old_key, None)
+        self._radfunc_state_cache.pop(old_key, None)
+        self._optical_imp_uploaded.discard(old_key)
+        for cache in (
+            self._channel_cache,
+            self._spectral_cache,
+            self._optical_slice_cache,
+            self._optical_spectrum_cache,
+        ):
+            for k in [k for k in cache if k[0] == old_key]:
+                del cache[k]
+
+    def _track_world_topology(self, world, topo_key: Tuple):
+        wid = id(world)
+        prev_key = self._world_last_topo.get(wid)
+        if prev_key is not None and prev_key != topo_key:
+            self._evict_topology_entry(prev_key)
+        self._world_last_topo[wid] = topo_key
 
     def clear_cache(self):
         """Release cached GPU acceleration structures and channel/spectral tables."""
@@ -212,6 +302,8 @@ class MetalEngine(RenderEngine):
         self._optical_imp_uploaded.clear()
         self._active_channel_key.clear()
         self._beam_state_cache.clear()
+        self._radfunc_state_cache.clear()
+        self._world_last_topo.clear()
         self._tasks_cache_key = None
         self._tasks_cache_arr = None
 
@@ -237,7 +329,7 @@ class MetalEngine(RenderEngine):
             raise exc
         if not quiet:
             warnings.warn(
-                f"MetalEngine falling back to CPU MulticoreEngine: {reason}",
+                f"{type(self).__name__} falling back to CPU MulticoreEngine: {reason}",
                 RuntimeWarning,
                 stacklevel=3,
             )
@@ -258,7 +350,9 @@ class MetalEngine(RenderEngine):
         unique_filters: List[np.ndarray],
         filter_keys: Tuple[bytes, ...],
     ) -> Tuple[object, CompiledChannelData]:
+        self._ensure_same_pid()
         topo_key = _world_topology_key(world)
+        self._track_world_topology(world, topo_key)
         wl_key = (float(template.min_wavelength), float(template.max_wavelength), int(template.bins))
         chan_key = (topo_key, wl_key, filter_keys)
 
@@ -272,10 +366,13 @@ class MetalEngine(RenderEngine):
         else:
             handle, compiled_geom = geom_entry
 
-        # 2. Check plasma invalidation -> clear channel & spectral caches for this topology
+        # 2. Check plasma & RadiationFunction invalidation -> clear channel & spectral caches
         pm = compiled_geom.plasma_material
+        rf = compiled_geom.radfunc_info
         plasma_invalidated = pm is not None and not is_plasma_cache_valid(pm)
-        if plasma_invalidated:
+        cur_rf_state = _radfunc_state_key(rf) if rf is not None else None
+        radfunc_invalidated = rf is not None and (self._radfunc_state_cache.get(topo_key) != cur_rf_state)
+        if plasma_invalidated or radfunc_invalidated:
             for k in [k for k in self._channel_cache if k[0] == topo_key]:
                 del self._channel_cache[k]
             for k in [k for k in self._spectral_cache if k[0] == topo_key]:
@@ -295,6 +392,8 @@ class MetalEngine(RenderEngine):
                 allow_doppler_band_avg=self.allow_doppler_band_avg,
             )
             self._channel_cache[chan_key] = chan_data
+            if rf is not None:
+                self._radfunc_state_cache[topo_key] = cur_rf_state
 
         # 4. Build Metal handle (if first time) or update channel buffers in-place
         active_tag = ("chan", chan_key)
@@ -305,7 +404,7 @@ class MetalEngine(RenderEngine):
             if plasma_dict is not None and chan_data.tri_emissivity is not None:
                 plasma_dict = dict(plasma_dict)
                 plasma_dict["tri_emissivity"] = chan_data.tri_emissivity
-            handle = _metal_backend.build_scene(
+            handle = self._backend.build_scene(
                 self._shader_src,
                 compiled_geom.meshes,
                 compiled_geom.inst_transforms,
@@ -320,7 +419,7 @@ class MetalEngine(RenderEngine):
             self._geom_cache[compiled_geom.topology_key] = (handle, compiled_geom)
             self._active_channel_key[compiled_geom.topology_key] = active_tag
         elif self._active_channel_key.get(topo_key) != active_tag:
-            _metal_backend.update_channels(
+            self._backend.update_channels(
                 handle,
                 chan_data.mat_nk_offsets,
                 chan_data.nk_table,
@@ -331,7 +430,9 @@ class MetalEngine(RenderEngine):
         return handle, chan_data
 
     def _prepare_scene_and_spectral(self, world, template) -> Tuple[object, CompiledSpectralData]:
+        self._ensure_same_pid()
         topo_key = _world_topology_key(world)
+        self._track_world_topology(world, topo_key)
         wl_key = (float(template.min_wavelength), float(template.max_wavelength), int(template.bins))
         spec_key = (topo_key, wl_key)
 
@@ -346,9 +447,12 @@ class MetalEngine(RenderEngine):
 
         pm = compiled_geom.plasma_material
         bms = compiled_geom.beam_materials
+        rf = compiled_geom.radfunc_info
         cur_beam_state = tuple(beam_state_key(bm) for bm in bms) if bms else ()
         beam_invalidated = bool(bms) and (self._beam_state_cache.get(topo_key) != cur_beam_state)
-        if (pm is not None and not is_plasma_cache_valid(pm)) or beam_invalidated:
+        cur_rf_state = _radfunc_state_key(rf) if rf is not None else None
+        radfunc_invalidated = rf is not None and (self._radfunc_state_cache.get(topo_key) != cur_rf_state)
+        if (pm is not None and not is_plasma_cache_valid(pm)) or beam_invalidated or radfunc_invalidated:
             for k in [k for k in self._channel_cache if k[0] == topo_key]:
                 del self._channel_cache[k]
             for k in [k for k in self._spectral_cache if k[0] == topo_key]:
@@ -362,11 +466,13 @@ class MetalEngine(RenderEngine):
             if bms:
                 # Re-capture state after compile_spectral populates attenuator caches
                 self._beam_state_cache[topo_key] = tuple(beam_state_key(bm) for bm in bms)
+            if rf is not None:
+                self._radfunc_state_cache[topo_key] = cur_rf_state
 
         if need_build_handle:
             if self._shader_src is None:
                 self._shader_src = _load_shader_source()
-            handle = _metal_backend.build_scene(
+            handle = self._backend.build_scene(
                 self._shader_src,
                 compiled_geom.meshes,
                 compiled_geom.inst_transforms,
@@ -384,7 +490,7 @@ class MetalEngine(RenderEngine):
         if self._active_channel_key.get(topo_key) != active_tag:
             if self._spectral_shader_src is None:
                 self._spectral_shader_src = _load_spectral_shader_source()
-            _metal_backend.upload_spectral_data(
+            self._backend.upload_spectral_data(
                 handle,
                 self._spectral_shader_src,
                 spec_data.mat_nk_offsets,
@@ -399,7 +505,9 @@ class MetalEngine(RenderEngine):
     def _prepare_scene_for_optical(
         self, world, min_wl: float, max_wl: float
     ) -> Tuple[object, CompiledGPUScene, CompiledOpticalSlice]:
+        self._ensure_same_pid()
         topo_key = _world_topology_key(world)
+        self._track_world_topology(world, topo_key)
         geom_entry = self._geom_cache.get(topo_key)
         need_build_handle = False
         if geom_entry is None:
@@ -426,7 +534,7 @@ class MetalEngine(RenderEngine):
                 self._shader_src = _load_shader_source()
             dummy_nk_off = np.zeros(len(compiled_geom.materials), dtype=np.uint32)
             dummy_nk_tbl = np.zeros((1, 2), dtype=np.float32)
-            handle = _metal_backend.build_scene(
+            handle = self._backend.build_scene(
                 self._shader_src,
                 compiled_geom.meshes,
                 compiled_geom.inst_transforms,
@@ -449,7 +557,7 @@ class MetalEngine(RenderEngine):
                 if topo_key not in self._optical_imp_uploaded
                 else None
             )
-            _metal_backend.upload_optical_data(
+            self._backend.upload_optical_data(
                 handle,
                 self._optical_shader_src,
                 imp_arg,
@@ -465,7 +573,9 @@ class MetalEngine(RenderEngine):
     def _prepare_scene_for_optical_spectrum(
         self, world, min_wl: float, max_wl: float, n_bins: int, sens: float, xyz_weights_f32: np.ndarray
     ) -> Tuple[object, CompiledGPUScene, CompiledOpticalSpectrum]:
+        self._ensure_same_pid()
         topo_key = _world_topology_key(world)
+        self._track_world_topology(world, topo_key)
         geom_entry = self._geom_cache.get(topo_key)
         need_build_handle = False
         if geom_entry is None:
@@ -494,7 +604,7 @@ class MetalEngine(RenderEngine):
                 self._shader_src = _load_shader_source()
             dummy_nk_off = np.zeros(len(compiled_geom.materials), dtype=np.uint32)
             dummy_nk_tbl = np.zeros((1, 2), dtype=np.float32)
-            handle = _metal_backend.build_scene(
+            handle = self._backend.build_scene(
                 self._shader_src,
                 compiled_geom.meshes,
                 compiled_geom.inst_transforms,
@@ -517,7 +627,7 @@ class MetalEngine(RenderEngine):
                 if topo_key not in self._optical_imp_uploaded
                 else None
             )
-            _metal_backend.upload_optical_spectrum(
+            self._backend.upload_optical_spectrum(
                 handle,
                 self._optical_shader_src,
                 imp_arg,
@@ -584,10 +694,11 @@ class MetalEngine(RenderEngine):
         observer = getattr(render, "__self__", None)
         quiet = bool(getattr(observer, "quiet", False))
 
-        if not is_metal_available():
+        if not self._is_backend_available():
+            msg = f"{self._backend_name} GPU ray tracing is not available on this system."
             return self._fallback_or_raise(
-                "Apple Metal ray tracing is not available on this system.",
-                RuntimeError("Apple Metal ray tracing is not available on this system."),
+                msg,
+                RuntimeError(msg),
                 tasks, render, update, render_args, render_kwargs, update_args, update_kwargs,
                 quiet=quiet,
             )
@@ -703,7 +814,7 @@ class MetalEngine(RenderEngine):
                     "extinction_prob": float(template.extinction_prob),
                     "seed": run_seed,
                 }
-                mean_2d, var_2d, total_rays = _metal_backend.render_pinhole_spectral(
+                mean_2d, var_2d, total_rays = self._backend.render_pinhole_spectral(
                     handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64)
                 )
                 for pipe in pipelines:
@@ -777,7 +888,7 @@ class MetalEngine(RenderEngine):
                     "extinction_prob": float(template.extinction_prob),
                     "seed": run_seed,
                 }
-                mean_f, var_f, total_rays = _metal_backend.render_pinhole_spectral(
+                mean_f, var_f, total_rays = self._backend.render_pinhole_spectral(
                     handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64), filter_matrix
                 )
                 mean_xyz = np.ascontiguousarray(mean_f[:, :3], dtype=np.float64)
@@ -855,7 +966,7 @@ class MetalEngine(RenderEngine):
                         "important_path_weight": float(template.important_path_weight),
                         "seed": run_seed,
                     }
-                    mean_xyz, var_xyz, total_rays_hero = _metal_backend.render_pinhole_optical_hero4(
+                    mean_xyz, var_xyz, total_rays_hero = self._backend.render_pinhole_optical_hero4(
                         handle, opt_cam_hero, coords_u32, min(self.batch_spp, 32), 65536
                     )
                     var_scale = 1.0 / float(k_mult)
@@ -911,7 +1022,7 @@ class MetalEngine(RenderEngine):
                         )
                     opt_cam = dict(opt_cam_base)
                     opt_cam["slice_id"] = int(slice_id) * 1024 + b
-                    mean_1d, var_1d, b_rays = _metal_backend.render_pinhole_optical_mono(
+                    mean_1d, var_1d, b_rays = self._backend.render_pinhole_optical_mono(
                         handle, opt_cam, coords_u32, min(self.batch_spp, 32), 65536
                     )
                     total_rays_all += int(b_rays)
@@ -976,7 +1087,7 @@ class MetalEngine(RenderEngine):
                     "extinction_prob": float(template.extinction_prob),
                     "seed": run_seed,
                 }
-                mean_f, var_f, total_rays = _metal_backend.render_pinhole_spectral(
+                mean_f, var_f, total_rays = self._backend.render_pinhole_spectral(
                     handle, spec_cam_dict, coords_u32, min(self.batch_spp, 64), filter_matrix
                 )
                 for pipe, ch_idx in zip(pipelines, pipe_to_chan):
@@ -1012,7 +1123,7 @@ class MetalEngine(RenderEngine):
             }
 
             eff_batch_spp = max(1, min(self.batch_spp, 524288 // max(1, nx * ny)))
-            mean_rad, var_rad, total_rays = _metal_backend.render_pinhole_power(
+            mean_rad, var_rad, total_rays = self._backend.render_pinhole_power(
                 handle, cam_dict, chan_data.chan_scales, eff_batch_spp
             )
 
@@ -1082,7 +1193,7 @@ class MetalEngine(RenderEngine):
             spec_obs_dict["min_wavelength"] = float(spec_data.min_wavelength)
             spec_obs_dict["max_wavelength"] = float(spec_data.max_wavelength)
 
-            mean_spec, var_spec, total_rays = _metal_backend.render_observer0d_spectral(
+            mean_spec, var_spec, total_rays = self._backend.render_observer0d_spectral(
                 handle, spec_obs_dict, None, min(self.batch_samples_0d, 4096)
             )
 
@@ -1111,7 +1222,7 @@ class MetalEngine(RenderEngine):
             obs_dict = dict(obs_base)
             obs_dict["n_channels"] = int(chan_data.n_channels)
             obs_dict["output_mode"] = int(chan_data.output_mode)
-            mean_1d, var_1d, total_rays = _metal_backend.render_observer0d(
+            mean_1d, var_1d, total_rays = self._backend.render_observer0d(
                 handle, obs_dict, chan_data.chan_scales, self.batch_samples_0d
             )
         except UnsupportedGPUSceneError:
@@ -1134,7 +1245,7 @@ class MetalEngine(RenderEngine):
             spec_obs_dict["min_wavelength"] = float(spec_data.min_wavelength)
             spec_obs_dict["max_wavelength"] = float(spec_data.max_wavelength)
 
-            mean_1d, var_1d, total_rays = _metal_backend.render_observer0d_spectral(
+            mean_1d, var_1d, total_rays = self._backend.render_observer0d_spectral(
                 handle, spec_obs_dict, filter_matrix, min(self.batch_samples_0d, 4096)
             )
 
@@ -1167,9 +1278,9 @@ class MetalEngine(RenderEngine):
         if not obs_list:
             return
 
-        if not is_metal_available():
+        if not self._is_backend_available():
             if not self.fallback:
-                raise RuntimeError("Apple Metal ray tracing is not available on this system.")
+                raise RuntimeError(f"{self._backend_name} GPU ray tracing is not available on this system.")
             for obs in obs_list:
                 obs.observe()
             return
@@ -1292,7 +1403,7 @@ class MetalEngine(RenderEngine):
                 }
 
                 if mode == "spec":
-                    mean_all, var_all, _rays_all = _metal_backend.render_fan_spectral(
+                    mean_all, var_all, _rays_all = self._backend.render_fan_spectral(
                         handle, chords_arr, spec_obs_dict, None, min(self.batch_samples_0d, 4096)
                     )
                     for k, obs in enumerate(grp):
@@ -1326,7 +1437,7 @@ class MetalEngine(RenderEngine):
                     filter_matrix = np.ascontiguousarray(
                         np.stack([f * delta_wl for f in unique_filters], axis=0), dtype=np.float64
                     )
-                    mean_all, var_all, _rays_all = _metal_backend.render_fan_spectral(
+                    mean_all, var_all, _rays_all = self._backend.render_fan_spectral(
                         handle, chords_arr, spec_obs_dict, filter_matrix, min(self.batch_samples_0d, 4096)
                     )
                     for k, obs in enumerate(grp):
@@ -1342,3 +1453,43 @@ class MetalEngine(RenderEngine):
 
             for obs in grp:
                 obs._finalise_pipelines()
+
+
+class CUDAEngine(MetalEngine):
+    """
+    NVIDIA CUDA GPU ray-tracing RenderEngine for Raysect/CHERAB observers (Linux).
+
+    Uses pure CUDA with a 2-level SAH BVH (no OptiX SDK required) and shares the
+    exact same scene compiler, spectral physics kernels, and observer API as
+    ``MetalEngine``. Transparently falls back to ``MulticoreEngine`` when
+    ``fallback=True`` and CUDA is unavailable.
+    """
+
+    _backend_name: str = "CUDA"
+    _needs_shader_source: bool = False
+
+    def _resolve_backend(self):
+        return _cuda_backend
+
+
+class GPUEngine(MetalEngine):
+    """
+    Cross-platform GPU ray-tracing RenderEngine (Apple Metal on macOS, NVIDIA CUDA on Linux).
+
+    Automatically selects the active native GPU backend on the host platform,
+    and falls back cleanly to ``MulticoreEngine`` when ``fallback=True`` and no
+    GPU backend is available.
+    """
+
+    def _resolve_backend(self):
+        if is_metal_available():
+            self._backend_name = "Metal"
+            self._needs_shader_source = True
+            return _metal_backend
+        if is_cuda_available():
+            self._backend_name = "CUDA"
+            self._needs_shader_source = False
+            return _cuda_backend
+        self._backend_name = "GPU"
+        self._needs_shader_source = False
+        return None

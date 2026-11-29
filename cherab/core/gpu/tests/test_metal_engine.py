@@ -1,3 +1,4 @@
+import os
 import unittest
 import warnings
 
@@ -34,8 +35,14 @@ from cherab.core.atomic import (
     deuterium,
 )
 from cherab.core.gpu import (
+    CUDAEngine,
+    GPUEngine,
     MetalEngine,
     UnsupportedGPUSceneError,
+    cuda_device_info,
+    gpu_device_info,
+    is_cuda_available,
+    is_gpu_available,
     is_metal_available,
     metal_device_info,
 )
@@ -193,7 +200,23 @@ class TestMetalEngine(unittest.TestCase):
         else:
             self.assertTrue(info is None or not info.get("supports_raytracing", False))
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+        cinfo = cuda_device_info()
+        if is_cuda_available():
+            self.assertIsInstance(cinfo, dict)
+            self.assertTrue(cinfo["supports_raytracing"])
+            self.assertIn("name", cinfo)
+            self.assertEqual(cinfo.get("backend"), "cuda")
+        else:
+            self.assertIsNone(cinfo)
+
+        ginfo = gpu_device_info()
+        if is_gpu_available():
+            self.assertIsInstance(ginfo, dict)
+            self.assertTrue(ginfo["supports_raytracing"])
+        else:
+            self.assertIsNone(ginfo)
+
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_axisymmetric_plasma_absorbing_box_matches_cpu(self):
         world = World()
         _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
@@ -213,7 +236,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_cam.spectral_bins = 1
         gpu_cam.pixel_samples = 64
         gpu_cam.quiet = True
-        gpu_cam.render_engine = MetalEngine(fallback=False, seed=12345)
+        gpu_cam.render_engine = GPUEngine(fallback=False, seed=12345)
         gpu_cam.observe()
 
         cpu_m = cpu_pipe.frame.mean
@@ -224,7 +247,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertLess(rel_diff, 0.02)
         self.assertGreater(corr, 0.999)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_reflective_materials_match_cpu(self):
         materials = [
             RoughConductor(ConstantSF(3.5), ConstantSF(2.8), 0.15),
@@ -251,7 +274,7 @@ class TestMetalEngine(unittest.TestCase):
                 gpu_cam.spectral_bins = 1
                 gpu_cam.pixel_samples = 128
                 gpu_cam.quiet = True
-                gpu_cam.render_engine = MetalEngine(fallback=False, seed=77)
+                gpu_cam.render_engine = GPUEngine(fallback=False, seed=77)
                 gpu_cam.observe()
 
                 cpu_m = cpu_pipe.frame.mean
@@ -261,14 +284,14 @@ class TestMetalEngine(unittest.TestCase):
                 self.assertLess(rel_diff, 0.03)
                 self.assertGreater(corr, 0.995)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_batch_spp_and_plasma_update(self):
         world = World()
         _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
         plasma, kd = _build_axisymmetric_test_plasma(world, ne_val=1e19)
         tf = translate(2.5, 0.0, 0.0) * rotate_basis(Vector3D(-1, 0, 0), Vector3D(0, 0, 1))
 
-        engine = MetalEngine(batch_spp=16, fallback=False, seed=99)
+        engine = GPUEngine(batch_spp=16, fallback=False, seed=99)
         p1 = PowerPipeline2D(display_progress=False)
         cam = PinholeCamera((16, 16), fov=60, parent=world, pipelines=[p1], transform=tf)
         cam.spectral_bins = 1
@@ -294,7 +317,7 @@ class TestMetalEngine(unittest.TestCase):
 
         self.assertAlmostEqual(sum2 / sum1, 2.0, delta=0.05)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_multi_bin_spectral_matches_cpu(self):
         world = World()
         mat = RoughConductor(ConstantSF(3.5), ConstantSF(2.8), 0.15)
@@ -314,7 +337,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_cam.spectral_bins = 4
         gpu_cam.pixel_samples = 64
         gpu_cam.quiet = True
-        gpu_cam.render_engine = MetalEngine(fallback=False, seed=314)
+        gpu_cam.render_engine = GPUEngine(fallback=False, seed=314)
         gpu_cam.observe()
 
         cpu_m = cpu_pipe.frame.mean
@@ -324,7 +347,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertLess(rel_diff, 0.03)
         self.assertGreater(corr, 0.995)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_polychromator_fibreoptic_line_and_bremsstrahlung_matches_cpu(self):
         world = World()
         # Smooth wavelength-dependent conductor (varies gently across 3 nm filters)
@@ -368,7 +391,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_fibre.min_wavelength = poly.min_wavelength
         gpu_fibre.max_wavelength = poly.max_wavelength
         gpu_fibre.spectral_bins = poly.spectral_bins
-        gpu_fibre.render_engine = MetalEngine(fallback=False, seed=2026)
+        gpu_fibre.render_engine = GPUEngine(fallback=False, seed=2026)
         gpu_fibre.observe()
 
         for cp, gp in zip(cpu_pipes, gpu_pipes):
@@ -381,7 +404,7 @@ class TestMetalEngine(unittest.TestCase):
                 f"Channel {cp.name}: GPU={gp.value.mean} vs CPU={cp.value.mean} (rel={rel_diff:.3f}, z={z:.2f})",
             )
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_sightline_power_and_radiance_pipelines_match_cpu(self):
         world = World()
         _make_box_mesh(half_extent=3.5, material=Lambert(ConstantSF(0.4)), parent=world)
@@ -406,7 +429,7 @@ class TestMetalEngine(unittest.TestCase):
             min_wavelength=650.0, max_wavelength=662.0, spectral_bins=120,
             pixel_samples=4000, quiet=True,
         )
-        gpu_los.render_engine = MetalEngine(fallback=False, seed=888)
+        gpu_los.render_engine = GPUEngine(fallback=False, seed=888)
         gpu_los.observe()
 
         self.assertGreater(cpu_r.value.mean, 0.0)
@@ -414,7 +437,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertLess(abs(gpu_r.value.mean - cpu_r.value.mean) / cpu_r.value.mean, 0.04)
         self.assertLess(abs(gpu_p.value.mean - cpu_p.value.mean) / cpu_p.value.mean, 0.04)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_pinhole_multifilter_radiance_and_line_emission_matches_cpu(self):
         world = World()
         _make_box_mesh(half_extent=3.5, material=RoughConductor(ConstantSF(3.5), ConstantSF(2.8), 0.15), parent=world)
@@ -444,7 +467,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_cam.spectral_bins = 110
         gpu_cam.pixel_samples = 64
         gpu_cam.quiet = True
-        gpu_cam.render_engine = MetalEngine(fallback=False, seed=555)
+        gpu_cam.render_engine = GPUEngine(fallback=False, seed=555)
         gpu_cam.observe()
 
         for cp, gp in ((cpu_p1, gpu_p1), (cpu_p2, gpu_p2)):
@@ -453,7 +476,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(abs(gm.sum() - cm.sum()) / cm.sum(), 0.03)
             self.assertGreater(float(np.corrcoef(cm.ravel(), gm.ravel())[0, 1]), 0.995)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_doppler_narrow_filter_upgrades_to_gpu_spectral_and_matches_cpu(self):
         world = World()
         _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
@@ -497,14 +520,14 @@ class TestMetalEngine(unittest.TestCase):
             min_wavelength=654.0, max_wavelength=659.0, spectral_bins=250,
             pixel_samples=50, quiet=True,
         )
-        gpu_los.render_engine = MetalEngine(fallback=False, seed=42)
+        gpu_los.render_engine = GPUEngine(fallback=False, seed=42)
         gpu_los.observe()
 
         self.assertGreater(cpu_p.value.mean, 0.0)
         rel_diff = abs(gpu_p.value.mean - cpu_p.value.mean) / cpu_p.value.mean
         self.assertLess(rel_diff, 0.02, f"GPU={gpu_p.value.mean} vs CPU={cpu_p.value.mean}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_spectrometer_doppler_gaussian_and_continuum_matches_cpu(self):
         world = World()
         wl_grid = np.array([650.0, 660.0])
@@ -564,7 +587,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_fibre.min_wavelength = spectrometer.min_wavelength
         gpu_fibre.max_wavelength = spectrometer.max_wavelength
         gpu_fibre.spectral_bins = spectrometer.spectral_bins
-        gpu_fibre.render_engine = MetalEngine(fallback=False, seed=101)
+        gpu_fibre.render_engine = GPUEngine(fallback=False, seed=101)
         gpu_fibre.observe()
 
         cpu_spec = cpu_pipes[0].samples.mean
@@ -582,7 +605,7 @@ class TestMetalEngine(unittest.TestCase):
         # Verify SpectralPower / SpectralRadiance == fibre.sensitivity
         np.testing.assert_allclose(gpu_pow, gpu_spec * gpu_fibre.sensitivity, rtol=1e-5)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_spectrometer_zeeman_triplet_matches_cpu(self):
         for pol in ("no", "pi", "sigma"):
             with self.subTest(polarisation=pol):
@@ -613,7 +636,7 @@ class TestMetalEngine(unittest.TestCase):
                     min_wavelength=654.5, max_wavelength=657.7, spectral_bins=400,
                     pixel_samples=10, quiet=True,
                 )
-                gpu_los.render_engine = MetalEngine(fallback=False, seed=7)
+                gpu_los.render_engine = GPUEngine(fallback=False, seed=7)
                 gpu_los.observe()
 
                 cm = cpu_pipe.samples.mean
@@ -624,7 +647,7 @@ class TestMetalEngine(unittest.TestCase):
                 self.assertLess(rel_int, 0.01)
                 self.assertGreater(corr, 0.999)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_csg_tessellation_volumes_and_normals(self):
         from math import pi, sqrt, tan
         from raysect.primitive import Box, Cylinder, Intersect, Subtract
@@ -654,7 +677,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertGreater(vol, 0.0)
             self.assertLess(abs(vol - exact_vol) / exact_vol, tol)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_optical_dielectric_emitter_rgb_and_adaptive_sampler_matches_cpu(self):
         from raysect.optical import ConstantSF, d65_white
         from raysect.optical.library import schott
@@ -695,7 +718,7 @@ class TestMetalEngine(unittest.TestCase):
         cam_gpu.spectral_bins = 8
         cam_gpu.spectral_rays = 8
         cam_gpu.pixel_samples = 64
-        cam_gpu.render_engine = MetalEngine(fallback=False, seed=42)
+        cam_gpu.render_engine = GPUEngine(fallback=False, seed=42)
         cam_gpu.observe()
         # Second pass exercises RGBAdaptiveSampler2D sparse pixel subset on GPU
         cam_gpu.observe()
@@ -714,7 +737,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertGreater(within_3sigma, 0.98)
             self.assertGreater(corr, 0.80)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_optical_hero_wavelength_and_mono_equivalence(self):
         from raysect.optical import ConstantSF, d65_white
         from raysect.optical.library import schott
@@ -735,7 +758,7 @@ class TestMetalEngine(unittest.TestCase):
             cam.spectral_bins = 16
             cam.spectral_rays = s_rays
             cam.pixel_samples = spp
-            cam.render_engine = MetalEngine(fallback=False, seed=seed, hero_wavelength=hero)
+            cam.render_engine = GPUEngine(fallback=False, seed=seed, hero_wavelength=hero)
             cam.observe()
             return rgb.xyz_frame.mean.copy(), rgb.xyz_frame.errors().copy()
 
@@ -756,7 +779,7 @@ class TestMetalEngine(unittest.TestCase):
                 self.assertLess(rel, 0.05, msg=f"{label} ch={ch} rel={rel:.4f}")
                 self.assertGreater(w3, 0.97, msg=f"{label} ch={ch} within_3sigma={w3:.4f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_spectral_line_merging_culling_and_multibatch_gpu_reduction(self):
         from cherab.core.gpu._scene_extract import bake_spectral_plasma_data
 
@@ -793,7 +816,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_f1.min_wavelength = 655.0
         gpu_f1.max_wavelength = 657.2
         gpu_f1.spectral_bins = 256
-        gpu_f1.render_engine = MetalEngine(fallback=False, seed=77, batch_samples_0d=4096)
+        gpu_f1.render_engine = GPUEngine(fallback=False, seed=77, batch_samples_0d=4096)
         gpu_f1.observe()
 
         gpu_p3 = SpectralRadiancePipeline0D(display_progress=False)
@@ -801,7 +824,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_f3.min_wavelength = 655.0
         gpu_f3.max_wavelength = 657.2
         gpu_f3.spectral_bins = 256
-        gpu_f3.render_engine = MetalEngine(fallback=False, seed=77, batch_samples_0d=256)
+        gpu_f3.render_engine = GPUEngine(fallback=False, seed=77, batch_samples_0d=256)
         gpu_f3.observe()
 
         # Single-batch and 3-batch GPU reduction with identical seed must agree to float32 precision!
@@ -814,7 +837,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertLess(rel, 0.02)
         self.assertGreater(corr, 0.999)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_zeeman_zero_bfield_and_broad_bin_erfc_matches_cpu(self):
         from cherab.core.model.lineshape import ZeemanTriplet
 
@@ -844,7 +867,7 @@ class TestMetalEngine(unittest.TestCase):
             gpu_sl.min_wavelength = 655.0
             gpu_sl.max_wavelength = 657.2
             gpu_sl.spectral_bins = 64
-            gpu_sl.render_engine = MetalEngine(fallback=False, seed=19)
+            gpu_sl.render_engine = GPUEngine(fallback=False, seed=19)
             gpu_sl.observe()
 
             cs = float(cpu_p.samples.mean.sum())
@@ -859,7 +882,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertAlmostEqual(sums_gpu["pi"] / sums_gpu["no"], 0.5, places=3)
         self.assertAlmostEqual(sums_gpu["sigma"] / sums_gpu["no"], 0.5, places=3)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_observe_chords_batched_fan_matches_cpu(self):
         world = World()
         _make_box_mesh(half_extent=3.0, material=AbsorbingSurface(), parent=world)
@@ -890,7 +913,7 @@ class TestMetalEngine(unittest.TestCase):
 
         for co in cpu_chords:
             co.observe()
-        eng = MetalEngine(fallback=False, seed=123)
+        eng = GPUEngine(fallback=False, seed=123)
         eng.observe_chords(gpu_chords)
 
         for i, (cp, gp) in enumerate(zip(cpu_pipes, gpu_pipes)):
@@ -932,7 +955,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(z, 3.0, msg=f"Filtered fan chord {i} z={z:.2f}")
             self.assertLess(rel, 0.04, msg=f"Filtered fan chord {i} rel={rel:.4f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_stark_broadened_line_matches_cpu(self):
         from cherab.core.model.lineshape import StarkBroadenedLine
 
@@ -970,7 +993,7 @@ class TestMetalEngine(unittest.TestCase):
             gpu_sl.min_wavelength = 483.0
             gpu_sl.max_wavelength = 489.0
             gpu_sl.spectral_bins = n_bins
-            gpu_sl.render_engine = MetalEngine(fallback=False, seed=31)
+            gpu_sl.render_engine = GPUEngine(fallback=False, seed=31)
             gpu_sl.observe()
 
             cs = float(cpu_p.samples.mean.sum())
@@ -981,7 +1004,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(rel, 0.015, msg=f"Stark {label} rel={rel:.4f}")
             self.assertGreater(corr, 0.999, msg=f"Stark {label} corr={corr:.6f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_parametrised_zeeman_triplet_matches_cpu(self):
         from cherab.core.model.lineshape import ParametrisedZeemanTriplet
 
@@ -1016,7 +1039,7 @@ class TestMetalEngine(unittest.TestCase):
             gpu_sl.min_wavelength = 655.0
             gpu_sl.max_wavelength = 657.2
             gpu_sl.spectral_bins = 256
-            gpu_sl.render_engine = MetalEngine(fallback=False, seed=41)
+            gpu_sl.render_engine = GPUEngine(fallback=False, seed=41)
             gpu_sl.observe()
 
             cs = float(cpu_p.samples.mean.sum())
@@ -1026,7 +1049,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(rel, 0.015, msg=f"ParamZeeman {label} rel={rel:.4f}")
             self.assertGreater(corr, 0.999, msg=f"ParamZeeman {label} corr={corr:.6f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_pinhole_2d_imaging_spectroscopy_matches_cpu(self):
         from raysect.optical.observer import SpectralPowerPipeline2D, SpectralRadiancePipeline2D
         from cherab.core.model.lineshape import StarkBroadenedLine
@@ -1066,7 +1089,7 @@ class TestMetalEngine(unittest.TestCase):
         gpu_cam.spectral_bins = 96
         gpu_cam.pixel_samples = 32
         gpu_cam.quiet = True
-        gpu_cam.render_engine = MetalEngine(fallback=False, seed=55)
+        gpu_cam.render_engine = GPUEngine(fallback=False, seed=55)
         gpu_cam.observe()
 
         for label, cp, gp in [("SpectralRadiance2D", cpu_rad, gpu_rad), ("SpectralPower2D", cpu_pow, gpu_pow)]:
@@ -1078,7 +1101,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(rel, 0.03, msg=f"{label} rel={rel:.4f}")
             self.assertGreater(corr, 0.99, msg=f"{label} corr={corr:.5f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_beam_cxrs_multi_energy_and_mutation_matches_cpu(self):
         from scipy.constants import atomic_mass, electron_mass
         from raysect.core.workflow import SerialEngine
@@ -1124,7 +1147,7 @@ class TestMetalEngine(unittest.TestCase):
             b.integrator.min_samples = 10
             beams.append(b)
 
-        gpu = MetalEngine(fallback=False, seed=71)
+        gpu = GPUEngine(fallback=False, seed=71)
 
         # 1. Batched multi-chord SightLine CXRS fan + filtered RadiancePipeline0D
         x_coords = [-0.20, 0.0, 0.20]
@@ -1172,7 +1195,7 @@ class TestMetalEngine(unittest.TestCase):
         mut_sum = float(g_mut.pipelines[0].samples.mean.sum())
         self.assertAlmostEqual(mut_sum / base_sum, 2.0, delta=0.05)
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_beam_emission_mse_and_zero_bfield_matches_cpu(self):
         from scipy.constants import atomic_mass, electron_mass
         from raysect.core.workflow import SerialEngine
@@ -1221,7 +1244,7 @@ class TestMetalEngine(unittest.TestCase):
 
             sl_g = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_angled,
                              min_wavelength=652.0, max_wavelength=663.0, spectral_bins=800, pixel_samples=1, quiet=True)
-            sl_g.render_engine = MetalEngine(fallback=False, seed=81)
+            sl_g.render_engine = GPUEngine(fallback=False, seed=81)
             sl_g.observe()
 
             cm = np.asarray(sl_c.pipelines[0].samples.mean)
@@ -1232,7 +1255,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(rel, 0.01, msg=f"{label} rel={rel:.4f}")
             self.assertGreater(corr, 0.9995, msg=f"{label} corr={corr:.6f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_combined_axisymmetric_plasma_and_beam_with_walls_matches_cpu(self):
         from raysect.optical.observer import RadiancePipeline2D, SpectralRadiancePipeline2D
         from cherab.core import Beam
@@ -1270,7 +1293,7 @@ class TestMetalEngine(unittest.TestCase):
                          min_wavelength=653.0, max_wavelength=661.0, spectral_bins=400, pixel_samples=64, quiet=True)
         sl_g = SightLine(pipelines=[SpectralRadiancePipeline0D(display_progress=False)], parent=world, transform=tf_sl,
                          min_wavelength=653.0, max_wavelength=661.0, spectral_bins=400, pixel_samples=128, quiet=True)
-        gpu = MetalEngine(fallback=False, seed=91)
+        gpu = GPUEngine(fallback=False, seed=91)
         sl_g.render_engine = gpu
         sl_c.observe()
         sl_g.observe()
@@ -1291,7 +1314,7 @@ class TestMetalEngine(unittest.TestCase):
         cam_c.min_wavelength = 653.0
         cam_c.max_wavelength = 661.0
         cam_c.spectral_bins = 128
-        cam_c.pixel_samples = 16
+        cam_c.pixel_samples = 64
         cam_c.quiet = True
         cam_c.observe()
 
@@ -1322,7 +1345,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertGreater(corr_s, 0.99, msg=f"Combined 2D spectral corr={corr_s:.5f}")
         self.assertLess(rel_r, 0.035, msg=f"Combined 2D radiance rel={rel_r:.4f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_observer_group_auto_batches_on_metal_engine(self):
         from cherab.tools.observers import FibreOpticGroup
 
@@ -1353,7 +1376,7 @@ class TestMetalEngine(unittest.TestCase):
 
         g_gpu = _make_group()
         g_gpu.pixel_samples = 128
-        g_gpu.render_engine = MetalEngine(fallback=False, seed=101)
+        g_gpu.render_engine = GPUEngine(fallback=False, seed=101)
         g_gpu.observe()
 
         for i, (oc, og) in enumerate(zip(g_cpu.observers, g_gpu.observers)):
@@ -1365,7 +1388,7 @@ class TestMetalEngine(unittest.TestCase):
             self.assertLess(rel, 0.03, msg=f"FibreOpticGroup chord {i} rel={rel:.4f}")
             self.assertGreater(corr, 0.998, msg=f"FibreOpticGroup chord {i} corr={corr:.6f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_axisymmetric_radiation_function_and_volume_transform_matches_cpu(self):
         from raysect.optical.material import VolumeTransform
         from raysect.primitive import Subtract
@@ -1406,7 +1429,7 @@ class TestMetalEngine(unittest.TestCase):
         c_gpu.spectral_bins = 1
         c_gpu.pixel_samples = 16
         c_gpu.quiet = True
-        c_gpu.render_engine = MetalEngine(fallback=False, seed=111)
+        c_gpu.render_engine = GPUEngine(fallback=False, seed=111)
         c_gpu.observe()
 
         rel = abs(p_gpu.frame.mean.sum() - p_cpu.frame.mean.sum()) / max(p_cpu.frame.mean.sum(), 1e-30)
@@ -1415,7 +1438,7 @@ class TestMetalEngine(unittest.TestCase):
         self.assertLess(rel, 0.025, msg=f"VolumeTransform RadiationFunction rel={rel:.4f}")
         self.assertGreater(corr, 0.995, msg=f"VolumeTransform RadiationFunction corr={corr:.5f}")
 
-    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
     def test_pinhole_rgb_pipeline_on_beam_matches_cpu(self):
         from scipy.constants import atomic_mass, electron_mass
         from raysect.optical.observer import RGBPipeline2D
@@ -1458,7 +1481,7 @@ class TestMetalEngine(unittest.TestCase):
         cam_c = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[rgb_cpu])
         cam_c.spectral_rays = 1
         cam_c.spectral_bins = 21
-        cam_c.pixel_samples = 64
+        cam_c.pixel_samples = 256
         cam_c.quiet = True
         cam_c.observe()
 
@@ -1466,9 +1489,9 @@ class TestMetalEngine(unittest.TestCase):
         cam_g = PinholeCamera((16, 12), fov=55, parent=world, transform=tf, pipelines=[rgb_gpu])
         cam_g.spectral_rays = 1
         cam_g.spectral_bins = 21
-        cam_g.pixel_samples = 64
+        cam_g.pixel_samples = 128
         cam_g.quiet = True
-        cam_g.render_engine = MetalEngine(fallback=False, seed=121)
+        cam_g.render_engine = GPUEngine(fallback=False, seed=121)
         cam_g.observe()
 
         cm = np.asarray(rgb_cpu.xyz_frame.mean)
@@ -1486,14 +1509,14 @@ class TestMetalEngine(unittest.TestCase):
         Cone(0.5, 1.0, parent=world, material=AbsorbingSurface())
         tf = translate(0, 0, -2.0)
 
-        # Strict mode raises UnsupportedGPUSceneError (when Metal is available)
-        if is_metal_available():
+        # Strict mode raises UnsupportedGPUSceneError (when a GPU backend is available)
+        if is_gpu_available():
             pipe = PowerPipeline2D(display_progress=False)
             cam = PinholeCamera((8, 8), parent=world, pipelines=[pipe], transform=tf)
             cam.pixel_samples = 2
             cam.spectral_bins = 1
             cam.quiet = True
-            cam.render_engine = MetalEngine(fallback=False)
+            cam.render_engine = GPUEngine(fallback=False)
             with self.assertRaises(UnsupportedGPUSceneError):
                 cam.observe()
 
@@ -1503,12 +1526,195 @@ class TestMetalEngine(unittest.TestCase):
         cam.pixel_samples = 2
         cam.spectral_bins = 1
         cam.quiet = True
-        cam.render_engine = MetalEngine(fallback=True)
+        cam.render_engine = GPUEngine(fallback=True)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             cam.observe()
         self.assertIsNotNone(pipe.frame)
         self.assertEqual(pipe.frame.shape, (8, 8))
+
+    @unittest.skipUnless(is_metal_available(), "Apple Metal ray tracing not available")
+    def test_metal_engine_direct_compatibility(self):
+        world = World()
+        _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
+        _build_axisymmetric_test_plasma(world)
+        tf = translate(2.5, 0.0, 0.0) * rotate_basis(Vector3D(-1, 0, 0), Vector3D(0, 0, 1))
+
+        pipe = PowerPipeline2D(display_progress=False)
+        cam = PinholeCamera((8, 8), parent=world, pipelines=[pipe], transform=tf)
+        cam.pixel_samples = 4
+        cam.spectral_bins = 1
+        cam.quiet = True
+        cam.render_engine = MetalEngine(fallback=False, seed=42)
+        cam.observe()
+        self.assertGreater(float(np.max(pipe.frame.mean)), 0.0)
+
+    def test_cuda_engine_unavailable_fallback_and_mock_contract(self):
+        world = World()
+        _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
+        _build_axisymmetric_test_plasma(world)
+        tf = translate(2.5, 0.0, 0.0) * rotate_basis(Vector3D(-1, 0, 0), Vector3D(0, 0, 1))
+
+        if not is_cuda_available():
+            pipe_strict = PowerPipeline2D(display_progress=False)
+            cam_s = PinholeCamera((4, 4), parent=world, pipelines=[pipe_strict], transform=tf)
+            cam_s.pixel_samples = 2
+            cam_s.spectral_bins = 1
+            cam_s.quiet = True
+            cam_s.render_engine = CUDAEngine(fallback=False)
+            with self.assertRaises(RuntimeError):
+                cam_s.observe()
+
+        # Verify CUDAEngine contract via a lightweight mock backend (no .metal shader reads!)
+        calls = {}
+
+        class _MockCudaBackend:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def build_scene(shader_src, meshes, inst_tfs, inst_nmats, inst_meta,
+                            mat_types, mat_rough, mat_nk_off, nk_tbl, plasma):
+                calls["shader_src"] = shader_src
+                calls["n_meshes"] = len(meshes)
+                calls["has_plasma"] = plasma is not None
+                return object()
+
+            @staticmethod
+            def render_pinhole_power(handle, cam_dict, chan_scales, batch_spp):
+                calls["nx"] = cam_dict["nx"]
+                calls["ny"] = cam_dict["ny"]
+                nx, ny = cam_dict["nx"], cam_dict["ny"]
+                mean = np.full((nx, ny), 42.0, dtype=np.float64)
+                var = np.full((nx, ny), 0.25, dtype=np.float64)
+                return mean, var, nx * ny * cam_dict["spp"]
+
+        eng = CUDAEngine(fallback=False, seed=7)
+        eng._backend = _MockCudaBackend()
+        pipe = PowerPipeline2D(display_progress=False)
+        cam = PinholeCamera((6, 4), parent=world, pipelines=[pipe], transform=tf)
+        cam.pixel_samples = 4
+        cam.spectral_bins = 1
+        cam.quiet = True
+        cam.render_engine = eng
+        cam.observe()
+
+        self.assertEqual(calls["shader_src"], "")
+        self.assertTrue(calls["has_plasma"])
+        self.assertEqual((calls["nx"], calls["ny"]), (6, 4))
+        self.assertTrue(np.all(pipe.frame.mean > 0.0))
+
+    @unittest.skipUnless(is_gpu_available() and hasattr(os, "fork"), "Requires GPU backend and os.fork()")
+    def test_gpu_handle_cleanup_safe_after_fork(self):
+        world = World()
+        _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
+        _build_axisymmetric_test_plasma(world)
+        tf = translate(2.5, 0.0, 0.0) * rotate_basis(Vector3D(-1, 0, 0), Vector3D(0, 0, 1))
+
+        eng = GPUEngine(fallback=False, seed=321)
+        pipe = PowerPipeline2D(display_progress=False)
+        cam = PinholeCamera((8, 8), parent=world, pipelines=[pipe], transform=tf)
+        cam.pixel_samples = 4
+        cam.spectral_bins = 1
+        cam.quiet = True
+        cam.render_engine = eng
+        cam.observe()
+        before = pipe.frame.mean.copy()
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                eng.clear_cache()
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status), msg=f"Child did not exit cleanly (status={status})")
+        self.assertEqual(os.WEXITSTATUS(status), 0)
+
+        # Parent GPU handle must remain intact and render cleanly (reset pass counter for deterministic parity)
+        eng._pass_counter = 0
+        cam.observe()
+        np.testing.assert_allclose(pipe.frame.mean, before, rtol=1e-5)
+
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
+    def test_moving_geometry_updates_gpu_scene(self):
+        from raysect.optical.material import UniformSurfaceEmitter
+        from raysect.optical.spectralfunction import ConstantSF
+        from raysect.primitive import Sphere
+
+        world = World()
+        sphere = Sphere(0.4, parent=world, transform=translate(0.0, 0.0, 2.0), material=UniformSurfaceEmitter(ConstantSF(10.0)))
+        eng = GPUEngine(fallback=False, seed=77)
+
+        pipe1 = PowerPipeline2D(display_progress=False)
+        cam = PinholeCamera((16, 16), parent=world, pipelines=[pipe1], fov=45)
+        cam.pixel_samples = 8
+        cam.spectral_bins = 1
+        cam.quiet = True
+        cam.render_engine = eng
+        cam.observe()
+        hit_sum = float(np.sum(pipe1.frame.mean))
+        self.assertGreater(hit_sum, 0.0)
+
+        # Move sphere 10 m out of frame WITHOUT calling clear_cache()
+        sphere.transform = translate(10.0, 0.0, 2.0)
+        pipe2 = PowerPipeline2D(display_progress=False)
+        cam.pipelines = [pipe2]
+        cam.observe()
+        moved_sum = float(np.sum(pipe2.frame.mean))
+        self.assertEqual(moved_sum, 0.0, msg=f"Stale GPU scene reused after moving sphere (sum={moved_sum})")
+
+        # Move sphere back and change its radius
+        sphere.transform = translate(0.0, 0.0, 2.0)
+        sphere.radius = 0.8
+        pipe3 = PowerPipeline2D(display_progress=False)
+        cam.pipelines = [pipe3]
+        cam.observe()
+        bigger_sum = float(np.sum(pipe3.frame.mean))
+        self.assertGreater(bigger_sum, hit_sum * 2.0)
+
+    @unittest.skipUnless(is_gpu_available(), "No GPU ray-tracing backend (Metal or CUDA) available")
+    def test_radfunc_inplace_array_mutation_invalidates_gpu_cache(self):
+        from cherab.tools.emitters import RadiationFunction
+        from raysect.primitive import Cylinder
+
+        verts = np.array([[0.8, -0.5], [1.6, -0.5], [1.6, 0.5], [0.8, 0.5]], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        kd = MeshKDTree2D(verts, tris)
+        tri_vals = np.array([1.0e5, 1.0e5], dtype=np.float64)
+        f2d = _PiecewiseMesh2D(kd, verts, tris, tri_vals)
+        # Share the underlying array in-place (like SOLPSFunction2D._grid_data)
+        backing = f2d._mesh.__getstate__()[0]
+
+        world = World()
+        _make_box_mesh(half_extent=3.5, material=AbsorbingSurface(), parent=world)
+        Cylinder(
+            1.7, 1.2, parent=world, transform=translate(0.0, 0.0, -0.6),
+            material=RadiationFunction(AxisymmetricMapper(f2d)),
+        )
+
+        eng = GPUEngine(fallback=False, seed=88)
+        tf = translate(2.5, 0.0, 0.0) * rotate_basis(Vector3D(-1, 0, 0), Vector3D(0, 0, 1))
+        pipe1 = PowerPipeline2D(display_progress=False)
+        cam = PinholeCamera((12, 12), parent=world, pipelines=[pipe1], transform=tf)
+        cam.pixel_samples = 8
+        cam.spectral_bins = 1
+        cam.quiet = True
+        cam.render_engine = eng
+        cam.observe()
+        s1 = float(np.sum(pipe1.frame.mean))
+        self.assertGreater(s1, 0.0)
+
+        # Mutate backing array in-place WITHOUT clear_cache()
+        backing *= 2.0
+        eng._pass_counter = 0
+        pipe2 = PowerPipeline2D(display_progress=False)
+        cam.pipelines = [pipe2]
+        cam.observe()
+        s2 = float(np.sum(pipe2.frame.mean))
+        self.assertAlmostEqual(s2 / s1, 2.0, places=5)
 
 
 if __name__ == "__main__":
