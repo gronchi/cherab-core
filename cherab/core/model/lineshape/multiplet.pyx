@@ -75,12 +75,12 @@ cdef class MultipletLineShape(LineShapeModel):
 
         super().__init__(line, wavelength, target_species, plasma, atomic_data)
 
-        multiplet = np.array(multiplet, dtype=np.float64)
+        multiplet = np.array(multiplet, dtype=np.float64, order='C')
 
         if not (len(multiplet.shape) == 2 and multiplet.shape[0] == 2):
             raise ValueError("The multiplet specification must be an array of shape (Nx2).")
 
-        if not multiplet[1, :].sum() == 1.0:
+        if not np.isclose(multiplet[1, :].sum(), 1.0, rtol=1e-5, atol=1e-8):
             raise ValueError("The multiplet line ratios should sum to one.")
 
         self._number_of_lines = multiplet.shape[1]

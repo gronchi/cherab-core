@@ -79,84 +79,84 @@ def import_eqdsk(file_path, drop_nan=False):
        >>> equilibrium = import_eqdsk("equilibrium.eqdsk")
     """
 
-    fh = open(file_path, 'r')
-    # Read the first line, which should contain the mesh sizes
-    desc = fh.readline()
-    if not desc:
-        raise IOError("Cannot read from input file")
+    with open(file_path, 'r') as fh:
+        # Read the first line, which should contain the mesh sizes
+        desc = fh.readline()
+        if not desc:
+            raise IOError("Cannot read from input file")
 
-    s = desc.split()
-    # Split by whitespace
-    if len(s) < 3:
-        raise IOError("First line must contain at least 3 numbers")
+        s = desc.split()
+        # Split by whitespace
+        if len(s) < 3:
+            raise IOError("First line must contain at least 3 numbers")
 
-    idum = int(s[-3])
-    nx = int(s[-2])  # number of horizontal grid points
-    ny = int(s[-1])  # number of vertical grid points
+        idum = int(s[-3])
+        nx = int(s[-2])  # number of horizontal grid points
+        ny = int(s[-1])  # number of vertical grid points
 
-    # Use a generator to read numbers
-    token = _eqdsk_file_numbers(fh)
+        # Use a generator to read numbers
+        token = _eqdsk_file_numbers(fh)
 
-    rdim = float(next(token))                # Horizontal dimension in meter of computational box
-    zdim = float(next(token))                # Vertical dimension in meter of computational box
-    b_vacuum_radius = float(next(token))     # R in meter of vacuum toroidal magnetic field BCENTR
-    rleft = float(next(token))               # Minimum R in meter of rectangular computational box
-    zmid = float(next(token))                # Z of center of computational box in meter
+        rdim = float(next(token))                # Horizontal dimension in meter of computational box
+        zdim = float(next(token))                # Vertical dimension in meter of computational box
+        b_vacuum_radius = float(next(token))     # R in meter of vacuum toroidal magnetic field BCENTR
+        rleft = float(next(token))               # Minimum R in meter of rectangular computational box
+        zmid = float(next(token))                # Z of center of computational box in meter
 
-    rmaxis = float(next(token))              # R of magnetic axis in meter
-    zmaxis = float(next(token))              # Z of magnetic axis in meter
-    psi_axis = float(next(token))            # poloidal flux at magnetic axis in Weber /rad
-    psi_lcfs = float(next(token))            # poloidal flux at the plasma boundary in Weber /rad
-    b_vacuum_magnitude = float(next(token))  # Reference vacuum toroidal field (T) ???
+        rmaxis = float(next(token))              # R of magnetic axis in meter
+        zmaxis = float(next(token))              # Z of magnetic axis in meter
+        psi_axis = float(next(token))            # poloidal flux at magnetic axis in Weber /rad
+        psi_lcfs = float(next(token))            # poloidal flux at the plasma boundary in Weber /rad
+        b_vacuum_magnitude = float(next(token))  # Reference vacuum toroidal field (T) ???
 
-    current = float(next(token))             # Plasma current in Ampere
-    psi_axis = float(next(token))            # poloidal flux at magnetic axis in Weber /rad
-    next(token)
-    rmaxis = float(next(token))              # R of magnetic axis in meter
-    next(token)
+        current = float(next(token))             # Plasma current in Ampere
+        psi_axis = float(next(token))            # poloidal flux at magnetic axis in Weber /rad
+        next(token)
+        rmaxis = float(next(token))              # R of magnetic axis in meter
+        next(token)
 
-    zmaxis = float(next(token))              # Z of magnetic axis in meter
-    next(token)
-    psi_lcfs = float(next(token))            # poloidal flux at the plasma boundary in Weber /rad
-    next(token)
-    next(token)
+        zmaxis = float(next(token))              # Z of magnetic axis in meter
+        next(token)
+        psi_lcfs = float(next(token))            # poloidal flux at the plasma boundary in Weber /rad
+        next(token)
+        next(token)
 
-    # Read arrays
-    def read_array(n, name="Unknown"):
-        data = np.zeros([n])
-        try:
-            for i in np.arange(n):
-                data[i] = float(next(token))
-        except:
-            raise IOError("Failed reading array '"+name+"' of size ", n)
-        return data
+        # Read arrays
+        def read_array(n, name="Unknown"):
+            data = np.zeros([n])
+            try:
+                for i in np.arange(n):
+                    data[i] = float(next(token))
+            except:
+                raise IOError("Failed reading array '"+name+"' of size ", n)
+            return data
 
-    def read_2d(nx, ny, name="Unknown"):
-        data = np.zeros([nx, ny])
-        for i in np.arange(ny):
-            data[:, i] = read_array(nx, name+"["+str(i)+"]")
-        return data
+        def read_2d(nx, ny, name="Unknown"):
+            data = np.zeros([nx, ny])
+            for i in np.arange(ny):
+                data[:, i] = read_array(nx, name+"["+str(i)+"]")
+            return data
 
-    f_profile_magnitude = read_array(nx, "fpol")  # Poloidal current function in m-T, F = RB T on flux grid
-    pres = read_array(nx, "pres")                 # Plasma pressure in nt / m 2 on uniform flux grid
-    ffprim = read_array(nx, "ffprim")             # FF’(ψ) in (mT) 2 / (Weber /rad) on uniform flux grid
-    pprime = read_array(nx, "pprime")             # P’(ψ) in (nt /m 2 ) / (Weber /rad) on uniform flux grid
-    psi_grid = read_2d(nx, ny, "psi")             # Poloidal flux in Weber / rad on the rectangular grid points
-    qpsi = read_array(nx, "qpsi")                 # q values on uniform flux grid from axis to boundary
+        f_profile_magnitude = read_array(nx, "fpol")  # Poloidal current function in m-T, F = RB T on flux grid
+        pres = read_array(nx, "pres")                 # Plasma pressure in nt / m 2 on uniform flux grid
+        ffprim = read_array(nx, "ffprim")             # FF’(ψ) in (mT) 2 / (Weber /rad) on uniform flux grid
+        pprime = read_array(nx, "pprime")             # P’(ψ) in (nt /m 2 ) / (Weber /rad) on uniform flux grid
+        psi_grid = read_2d(nx, ny, "psi")             # Poloidal flux in Weber / rad on the rectangular grid points
+        qpsi = read_array(nx, "qpsi")                 # q values on uniform flux grid from axis to boundary
 
-    # Read boundary and limiters, if present
-    nbdry = int(next(token))  # Number of boundary points
-    nlim = int(next(token))   # Number of limiter points
+        # Read boundary and limiters, if present
+        nbdry = int(next(token))  # Number of boundary points
+        nlim = int(next(token))   # Number of limiter points
 
-    r_z_bdry = np.zeros([2, nbdry])
-    for i in range(nbdry):
-        r_z_bdry[0, i] = float(next(token))
-        r_z_bdry[1, i] = float(next(token))
+        r_z_bdry = np.zeros([2, nbdry])
+        for i in range(nbdry):
+            r_z_bdry[0, i] = float(next(token))
+            r_z_bdry[1, i] = float(next(token))
 
-    r_z_lim = np.zeros([2,nlim])
-    for i in range(nlim):
-        r_z_lim[0, i] = float(next(token))
-        r_z_lim[1, i] = float(next(token))
+        r_z_lim = np.zeros([2,nlim])
+        for i in range(nlim):
+            r_z_lim[0, i] = float(next(token))
+            r_z_lim[1, i] = float(next(token))
 
     r = np.linspace(rleft, rleft + rdim, nx)
     z = np.linspace(zmid - zdim/2, zmid + zdim/2, ny)

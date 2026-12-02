@@ -191,6 +191,7 @@ static void cuda_scene_destructor(PyObject *capsule) {
     if (!h || h->creator_pid != getpid()) {
         return;
     }
+    cudaSetDevice(h->device_id);
     delete h;
 }
 
@@ -203,6 +204,16 @@ static CudaSceneHandle *get_cuda_scene_handle(PyObject *capsule) {
         PyErr_SetString(
             PyExc_RuntimeError,
             "CudaScene handle was created in a parent process and cannot be used after fork()."
+        );
+        return nullptr;
+    }
+    cudaError_t err = cudaSetDevice(h->device_id);
+    if (err != cudaSuccess) {
+        PyErr_Format(
+            PyExc_RuntimeError,
+            "cudaSetDevice(%d) failed: %s",
+            h->device_id,
+            cudaGetErrorString(err)
         );
         return nullptr;
     }

@@ -84,7 +84,12 @@ cpdef Mesh toroidal_mesh_from_polygon(object polygon, double toroidal_extent, ob
         raise ValueError("The 'toroidal_extent' should be in the range 0 < 'toroidal_extent' <= 360.")
 
     num_poloidal_vertices = polygon.shape[0]
-    theta = toroidal_extent / num_toroidal_segments  # toroidal step
+    if toroidal_extent == 360.:
+        theta = toroidal_extent / num_toroidal_segments  # toroidal step
+    else:
+        if num_toroidal_segments < 2:
+            raise ValueError("Partial toroidal meshes (toroidal_extent < 360) require at least 2 toroidal segments.")
+        theta = toroidal_extent / (num_toroidal_segments - 1)  # toroidal step spanning [0, toroidal_extent]
 
     vertices = np.zeros((num_poloidal_vertices * num_toroidal_segments, 3))
     vertices_mv = vertices

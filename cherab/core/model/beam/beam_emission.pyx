@@ -205,9 +205,11 @@ cdef class BeamEmissionLine(BeamModel):
         # obtain wavelength for specified line
         self._wavelength = self._atomic_data.wavelength(beam_element, 0, transition)
 
-        # obtain beam emission rates and associated density function for each species in plasma
+        # obtain beam emission rates and associated density function for each ionised species in plasma
         self._rates_list = []
         for species in self._plasma.composition:
+            if species.charge == 0:
+                continue
             rate = self._atomic_data.beam_emission_pec(beam_element, species.element, species.charge, transition)
             self._rates_list.append((species, rate))
 

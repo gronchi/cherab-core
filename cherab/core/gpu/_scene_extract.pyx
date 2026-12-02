@@ -8,6 +8,7 @@ helpers for CHERAB GPU rendering backends.
 from libc.math cimport sqrt, log, exp, tan, ceil, M_PI
 from libc.stdint cimport uint32_t, uint64_t
 from libc.string cimport memcpy, memset
+import hashlib
 import numpy as np
 cimport numpy as np
 cimport cython
@@ -130,6 +131,77 @@ def is_plasma_cache_valid(PlasmaMaterial pm not None):
     return bool(pm._cache_loaded)
 
 
+cdef void _hash_backing_func(object hasher, object obj):
+    """Hash backing NumPy array contents (if any) of a Function3D / VectorFunction3D."""
+    cdef object f2d = None, arr = None, st
+    if obj is None:
+        hasher.update(b"N")
+        return
+    if isinstance(obj, AxisymmetricMapper):
+        f2d = (<AxisymmetricMapper> obj).function2d
+    elif isinstance(obj, VectorAxisymmetricMapper):
+        f2d = (<VectorAxisymmetricMapper> obj).function2d
+    else:
+        f2d = obj
+    arr = getattr(f2d, "_grid_data", None)
+    if arr is None:
+        arr = getattr(f2d, "_grid_vectors", None)
+    if arr is None:
+        arr = getattr(f2d, "_triangle_data", None)
+    if arr is None:
+        for cand in (f2d, getattr(f2d, "_mesh", None)):
+            if cand is not None and hasattr(cand, "__getstate__"):
+                try:
+                    st = cand.__getstate__()
+                    if isinstance(st, tuple) and st and isinstance(st[0], np.ndarray):
+                        arr = st[0]
+                        break
+                except Exception:
+                    pass
+    if isinstance(arr, np.ndarray):
+        c_arr = np.ascontiguousarray(arr)
+        hasher.update(f"A:{arr.shape}:{arr.dtype}:".encode("ascii"))
+        hasher.update(memoryview(c_arr))
+    else:
+        hasher.update(f"O:{id(f2d)}:".encode("ascii"))
+
+
+cdef void _hash_distribution(object hasher, object dist):
+    if dist is None:
+        hasher.update(b"DN")
+        return
+    if type(dist) is Maxwellian:
+        _hash_backing_func(hasher, (<Maxwellian> dist)._density)
+        _hash_backing_func(hasher, (<Maxwellian> dist)._temperature)
+        _hash_backing_func(hasher, (<Maxwellian> dist)._velocity)
+    else:
+        hasher.update(f"D:{id(dist)}:".encode("ascii"))
+
+
+def plasma_state_key(PlasmaMaterial pm not None):
+    """Return a fast content digest of PlasmaMaterial's backing arrays to catch in-place edits."""
+    cdef object hasher = hashlib.blake2b(digest_size=16)
+    cdef object plasma = pm._plasma
+    cdef Species sp
+    cdef object m, pwr, zf
+    if plasma is None:
+        return b""
+    _hash_distribution(hasher, plasma.electron_distribution)
+    _hash_backing_func(hasher, plasma.b_field)
+    for sp in plasma.composition:
+        hasher.update(f"S:{sp.element.atomic_number}:{sp.charge}:".encode("ascii"))
+        _hash_distribution(hasher, sp.distribution)
+    for m in pm._models:
+        hasher.update(f"M:{id(m)}:".encode("ascii"))
+        pwr = getattr(m, "_power_density", None)
+        if pwr is not None:
+            _hash_backing_func(hasher, pwr)
+        zf = getattr(m, "zeff", None)
+        if zf is not None and not isinstance(zf, (int, float)):
+            _hash_backing_func(hasher, zf)
+    return hasher.digest()
+
+
 cdef bint _is_solps_line_emitter(object m):
     return (
         type(m).__name__ == "SOLPSLineEmitter"
@@ -148,7 +220,7 @@ def extract_radfunc_info(Function3D rad_func not None):
         kd = getattr(f2d, "_mesh_kdtree", None)
         piecewise_const = kd is not None and bool(getattr(f2d, "_is_piecewise_constant_on_kdtree", False))
         if piecewise_const:
-            zero_outside = bool(getattr(f2d, "_kdtree_zero_outside", getattr(f2d, "default_value", 0.0) == 0.0))
+            zero_outside = bool(getattr(f2d, "_zero_outside_kdtree", False))
             cand_cm = getattr(f2d, "_mesh_cell_map", None)
             if (
                 isinstance(cand_cm, np.ndarray)

@@ -38,9 +38,11 @@ def _find_cuda_toolkit():
 
     cuda_root = path.dirname(path.dirname(nvcc_path))
     include_dir = path.join(cuda_root, "include")
+    if not path.isdir(include_dir) and path.isdir(path.join(cuda_root, "..", "cuda", "include")):
+        include_dir = path.normpath(path.join(cuda_root, "..", "cuda", "include"))
     lib_dir = None
-    for rel in ("lib64", "targets/x86_64-linux/lib", "lib"):
-        cand_lib = path.join(cuda_root, rel)
+    for rel in ("lib64", "targets/x86_64-linux/lib", "lib", "../cuda/lib64", "../cuda/targets/x86_64-linux/lib"):
+        cand_lib = path.normpath(path.join(cuda_root, rel))
         if path.isdir(cand_lib) and (
             path.exists(path.join(cand_lib, "libcudart.so"))
             or path.exists(path.join(cand_lib, "libcudart_static.a"))
@@ -117,7 +119,11 @@ class BuildExt(_build_ext):
 
         super().build_extensions()
 
-multiprocessing.set_start_method('fork')
+if sys.platform != "win32":
+    try:
+        multiprocessing.set_start_method('fork')
+    except RuntimeError:
+        pass
 
 force = False
 profile = False
@@ -179,7 +185,7 @@ for package in source_paths:
 # generate .c files from .pyx
 extensions = cythonize(
     extensions,
-    nthreads=multiprocessing.cpu_count(),
+    nthreads=num_processes,
     force=force,
     compiler_directives=cython_directives,
 )

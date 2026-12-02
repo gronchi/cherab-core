@@ -289,6 +289,8 @@ cdef class BeamCXLine(BeamModel):
             total_ne += target_ne
 
         # normalise charge density weighted sum
+        if total_ne == 0.0:
+            return 0.0
         return pop_coeff / total_ne
 
     cdef int _populate_cache(self) except -1:
@@ -349,9 +351,11 @@ cdef class BeamCXLine(BeamModel):
 
             else:
 
-                # obtain population coefficients for all plasma species with which the beam interacts
+                # obtain population coefficients for all ionised plasma species with which the beam interacts
                 population_data = []
                 for species in self._plasma.composition:
+                    if species.charge == 0:
+                        continue
 
                     # bundle coefficient with its species
                     coeff = self._atomic_data.beam_population_rate(donor_element, rate.donor_metastable,

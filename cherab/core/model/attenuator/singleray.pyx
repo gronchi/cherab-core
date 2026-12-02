@@ -336,6 +336,8 @@ cdef class SingleRayAttenuator(BeamAttenuator):
 
         self._stopping_data = []
         for species in self._plasma.composition:
+            if species.charge == 0:
+                continue
             stopping_coeff = self._atomic_data.beam_stopping_rate(self._beam.element, species.element, species.charge)
             self._stopping_data.append((species, stopping_coeff))
 

@@ -57,7 +57,14 @@ cpdef Spectrum add_gaussian_line(double radiance, double wavelength, double sigm
     cdef double lower_integral, upper_integral
     cdef int start, end, i
 
-    if sigma <= 0:
+    if sigma < 0:
+        return spectrum
+
+    if sigma == 0:
+        if spectrum.min_wavelength <= wavelength < spectrum.max_wavelength:
+            i = <int> floor((wavelength - spectrum.min_wavelength) / spectrum.delta_wavelength)
+            if 0 <= i < spectrum.bins:
+                spectrum.samples_mv[i] += radiance / spectrum.delta_wavelength
         return spectrum
 
     # calculate and check end of limits

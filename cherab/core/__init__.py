@@ -23,6 +23,8 @@ from .plasma import *
 from .beam import *
 from .distribution import *
 from .model import *
+import importlib as _importlib
+model = _importlib.import_module('.model', __name__)
 
 # parse the package version number
 with open(_path.join(_path.dirname(__file__), 'VERSION')) as _f:
