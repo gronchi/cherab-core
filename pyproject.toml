@@ -3,6 +3,6 @@ requires = [
     "setuptools>=62.3",
     "numpy>=2.0",
     "cython~=3.1",
-    "raysect @ git+https://github.com/gronchi/raysect.git@feature/raytracing-optimizations",
+    "raysect @ git+https://github.com/gronchi/raysect.git@feature/polarized-stokes-transport",
 ]
 build-backend="setuptools.build_meta"

@@ -19,12 +19,12 @@ with NumPy >= 2.0 and Cython ~= 3.1.
 
 ### Installing This Branch
 
-This `feature/raytracing-optimizations` branch includes CPU ray-tracing
+This `feature/polarized-stokes-transport` branch includes CPU ray-tracing
 optimizations as well as optional GPU ray-tracing backends (Apple Metal on macOS
 and NVIDIA CUDA on Linux) and depends on the matching `raysect` fork branch:
 
 ```bash
-pip install "git+https://github.com/gronchi/cherab-core.git@feature/raytracing-optimizations"
+pip install "git+https://github.com/gronchi/cherab-core.git@feature/polarized-stokes-transport"
 ```
 
 *(Upstream stable releases without these branch features remain available via
@@ -36,7 +36,7 @@ Clone the repository inside a virtual or conda environment, install the build
 dependencies (including the matching `raysect` branch), and build locally:
 
 ```bash
-git clone -b feature/raytracing-optimizations https://github.com/gronchi/cherab-core.git
+git clone -b feature/polarized-stokes-transport https://github.com/gronchi/cherab-core.git
 cd cherab-core
 pip install -r requirements.txt
 pip install --no-build-isolation --no-deps -e .

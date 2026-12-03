@@ -276,7 +276,7 @@ setup(
         "numpy>=2.0",
         "scipy",
         "matplotlib",
-        "raysect @ git+https://github.com/gronchi/raysect.git@feature/raytracing-optimizations",
+        "raysect @ git+https://github.com/gronchi/raysect.git@feature/polarized-stokes-transport",
     ],
     extras_require={
         # Running ./dev/build_docs.sh runs setup.py, which requires cython.
