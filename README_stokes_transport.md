@@ -2,6 +2,14 @@
 
 This document describes how to use the polarized **Stokes–Mueller plasma & beam emission models**, **native Apple Metal / NVIDIA CUDA GPU Stokes ray-tracing kernels**, and **polarimetric synthetic-diagnostic tools** implemented on the `feature/polarized-stokes-transport` branch of **CHERAB Core**.
 
+> **Installation note (existing environments):** Running `pip install` into an active Python/conda environment overwrites the existing installation in that environment. To keep an existing installation untouched, install into a fresh environment (e.g., `mamba create -n cherab-stokes python=3.11 && mamba activate cherab-stokes`). To overwrite an existing `raysect` / `cherab` / `cherab-solps` installation cleanly when version numbers are unchanged (avoiding `Requirement already satisfied` on dependencies), run:
+> ```bash
+> pip install --upgrade --force-reinstall --no-deps \
+>   "git+https://github.com/gronchi/raysect.git@feature/polarized-stokes-transport" \
+>   "git+https://github.com/gronchi/cherab-core.git@feature/polarized-stokes-transport" \
+>   "git+https://github.com/gronchi/cherab-solps.git@feature/polarized-stokes-transport"
+> ```
+
 ---
 
 ## 1. Overview of New Physics & Capabilities
