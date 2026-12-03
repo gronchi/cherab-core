@@ -97,6 +97,67 @@ cpdef Spectrum add_gaussian_line(double radiance, double wavelength, double sigm
     return spectrum
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+cpdef StokesSpectrum add_gaussian_stokes_line(
+    double I,
+    double Q,
+    double U,
+    double V,
+    double wavelength,
+    double sigma,
+    StokesSpectrum stokes,
+):
+    """Add a Gaussian-broadened polarized spectral line with Stokes vector (I, Q, U, V)."""
+    cdef double temp, weight
+    cdef double cutoff_lower_wavelength, cutoff_upper_wavelength
+    cdef double lower_wavelength, upper_wavelength
+    cdef double lower_integral, upper_integral
+    cdef int start, end, i
+
+    if sigma < 0.0:
+        return stokes
+
+    if sigma == 0.0:
+        if stokes.min_wavelength <= wavelength < stokes.max_wavelength:
+            i = <int> floor((wavelength - stokes.min_wavelength) / stokes.delta_wavelength)
+            if 0 <= i < stokes.bins:
+                weight = 1.0 / stokes.delta_wavelength
+                stokes.samples_mv[0, i] += I * weight
+                stokes.samples_mv[1, i] += Q * weight
+                stokes.samples_mv[2, i] += U * weight
+                stokes.samples_mv[3, i] += V * weight
+        return stokes
+
+    cutoff_lower_wavelength = wavelength - GAUSSIAN_CUTOFF_SIGMA * sigma
+    if stokes.max_wavelength < cutoff_lower_wavelength:
+        return stokes
+
+    cutoff_upper_wavelength = wavelength + GAUSSIAN_CUTOFF_SIGMA * sigma
+    if stokes.min_wavelength > cutoff_upper_wavelength:
+        return stokes
+
+    start = max(0, <int> floor((cutoff_lower_wavelength - stokes.min_wavelength) / stokes.delta_wavelength))
+    end = min(stokes.bins, <int> ceil((cutoff_upper_wavelength - stokes.min_wavelength) / stokes.delta_wavelength))
+
+    temp = 1.0 / (M_SQRT2 * sigma)
+    lower_wavelength = stokes.min_wavelength + start * stokes.delta_wavelength
+    lower_integral = erf((lower_wavelength - wavelength) * temp)
+    for i in range(start, end):
+        upper_wavelength = stokes.min_wavelength + stokes.delta_wavelength * (i + 1)
+        upper_integral = erf((upper_wavelength - wavelength) * temp)
+        weight = 0.5 * (upper_integral - lower_integral) / stokes.delta_wavelength
+        stokes.samples_mv[0, i] += I * weight
+        stokes.samples_mv[1, i] += Q * weight
+        stokes.samples_mv[2, i] += U * weight
+        stokes.samples_mv[3, i] += V * weight
+        lower_wavelength = upper_wavelength
+        lower_integral = upper_integral
+
+    return stokes
+
+
 cdef class GaussianLine(LineShapeModel):
     """
     Produces Gaussian line shape.

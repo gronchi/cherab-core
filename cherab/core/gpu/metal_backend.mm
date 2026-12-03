@@ -212,6 +212,53 @@ struct ReduceSpectraParams {
     uint32_t n_chords;
 };
 
+struct StokesParams {
+    uint32_t cur_samples;
+    uint32_t sample_offset;
+    uint32_t bins;
+    uint32_t nx;
+
+    uint32_t ny;
+    uint32_t max_depth;
+    uint32_t has_plasma;
+    uint32_t n_lines;
+
+    float    min_wavelength;
+    float    max_wavelength;
+    float    delta_wavelength;
+    uint32_t seed;
+
+    uint32_t has_continuum;
+    uint32_t has_bfield;
+    uint32_t grid_dim;
+    uint32_t bgrid_dim;
+
+    float    cyl_r_out;
+    float    cyl_z_min;
+    float    cyl_z_max;
+    float    mesh_r_min;
+
+    float    mesh_r_max;
+    float    mesh_z_min;
+    float    mesh_z_max;
+    float    obs_is_fibre;
+
+    simd_float4 w2p_row0;
+    simd_float4 w2p_row1;
+    simd_float4 w2p_row2;
+
+    simd_float4 obs_origin_a;
+    simd_float4 obs_right_b;
+    simd_float4 obs_up_c;
+    simd_float4 obs_fwd_sens;
+
+    simd_float4 det_ref_axis;
+    simd_float4 det_m0;
+    simd_float4 det_m1;
+    simd_float4 det_m2;
+    simd_float4 det_m3;
+};
+
 struct MetalSceneHandle {
     pid_t                        creator_pid = getpid();
     id<MTLDevice>                device = nil;
@@ -226,6 +273,8 @@ struct MetalSceneHandle {
     id<MTLComputePipelineState>  pso_reduce_spectra_filtered = nil;
     id<MTLComputePipelineState>  pso_pinhole_optical_mono = nil;
     id<MTLComputePipelineState>  pso_pinhole_optical_hero4 = nil;
+    id<MTLComputePipelineState>  pso_obs0d_stokes = nil;
+    id<MTLComputePipelineState>  pso_pinhole_stokes = nil;
 
     NSMutableArray<id<MTLAccelerationStructure>> *blasArray = nil;
     id<MTLAccelerationStructure> tlas = nil;
@@ -2558,6 +2607,262 @@ static PyObject *py_render_pinhole_optical_hero4(PyObject *self, PyObject *args)
     }
 }
 
+static bool ensure_stokes_psos(MetalSceneHandle *h, const char *shader_src) {
+    if (h->pso_obs0d_stokes != nil && h->pso_pinhole_stokes != nil) return true;
+    NSError *err = nil;
+    NSString *srcStr = [NSString stringWithUTF8String:shader_src];
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [h->device newLibraryWithSource:srcStr options:opts error:&err];
+    if (!lib) {
+        PyErr_Format(PyExc_RuntimeError, "Failed to compile stokes_trace.metal: %s",
+                     err ? [[err localizedDescription] UTF8String] : "unknown");
+        return false;
+    }
+    std::string pso_err;
+    h->pso_obs0d_stokes = compile_pso(h->device, lib, "render_observer0d_stokes", pso_err);
+    if (!h->pso_obs0d_stokes) {
+        PyErr_Format(PyExc_RuntimeError, "Failed to create render_observer0d_stokes PSO: %s", pso_err.c_str());
+        return false;
+    }
+    h->pso_pinhole_stokes = compile_pso(h->device, lib, "render_pinhole_stokes", pso_err);
+    if (!h->pso_pinhole_stokes) {
+        PyErr_Format(PyExc_RuntimeError, "Failed to create render_pinhole_stokes PSO: %s", pso_err.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void fill_stokes_common_params(MetalSceneHandle *h, StokesParams &p, PyObject *obs_dict,
+                                      const float *ref3, const float *m16) {
+    memset(&p, 0, sizeof(StokesParams));
+    p.bins             = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "bins"));
+    p.max_depth        = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "max_depth"));
+    p.min_wavelength   = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "min_wavelength"));
+    p.max_wavelength   = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "max_wavelength"));
+    p.delta_wavelength = (p.max_wavelength - p.min_wavelength) / (float)p.bins;
+    p.seed             = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(obs_dict, "seed"));
+
+    p.has_plasma    = h->has_plasma;
+    p.n_lines       = h->spec_n_lines;
+    p.has_continuum = h->spec_has_cont;
+    p.has_bfield    = h->spec_has_bfield;
+    p.grid_dim      = h->grid_dim;
+    p.bgrid_dim     = h->bgrid_dim;
+    p.cyl_r_out     = h->cyl_r_out;
+    p.cyl_z_min     = h->cyl_z_min;
+    p.cyl_z_max     = h->cyl_z_max;
+    p.mesh_r_min    = h->mesh_r_min;
+    p.mesh_r_max    = h->mesh_r_max;
+    p.mesh_z_min    = h->mesh_z_min;
+    p.mesh_z_max    = h->mesh_z_max;
+    p.w2p_row0      = h->w2p_row0;
+    p.w2p_row1      = h->w2p_row1;
+    p.w2p_row2      = h->w2p_row2;
+
+    p.det_ref_axis = simd_make_float4(ref3[0], ref3[1], ref3[2], 0.0f);
+    p.det_m0 = simd_make_float4(m16[0],  m16[1],  m16[2],  m16[3]);
+    p.det_m1 = simd_make_float4(m16[4],  m16[5],  m16[6],  m16[7]);
+    p.det_m2 = simd_make_float4(m16[8],  m16[9],  m16[10], m16[11]);
+    p.det_m3 = simd_make_float4(m16[12], m16[13], m16[14], m16[15]);
+}
+
+static void bind_stokes_buffers(id<MTLComputeCommandEncoder> enc, MetalSceneHandle *h,
+                                const StokesParams &p, id<MTLBuffer> out_buf) {
+    id<MTLBuffer> dummy = h->buf_materials;
+    [enc setAccelerationStructure:h->tlas atBufferIndex:0];
+    [enc setBytes:&p length:sizeof(StokesParams) atIndex:1];
+    [enc setBuffer:h->buf_instances  offset:0 atIndex:2];
+    [enc setBuffer:h->buf_meshes     offset:0 atIndex:3];
+    [enc setBuffer:h->buf_verts_3d   offset:0 atIndex:4];
+    [enc setBuffer:h->buf_tris_3d    offset:0 atIndex:5];
+    [enc setBuffer:h->buf_vnorms_3d  offset:0 atIndex:6];
+    [enc setBuffer:h->buf_vnorm_tris offset:0 atIndex:7];
+    [enc setBuffer:h->buf_materials  offset:0 atIndex:8];
+    [enc setBuffer:h->buf_nk_table   offset:0 atIndex:9];
+    [enc setBuffer:(h->buf_grid_off     ?: dummy) offset:0 atIndex:10];
+    [enc setBuffer:(h->buf_grid_tris    ?: dummy) offset:0 atIndex:11];
+    [enc setBuffer:(h->buf_verts_2d     ?: dummy) offset:0 atIndex:12];
+    [enc setBuffer:(h->buf_tris_2d      ?: dummy) offset:0 atIndex:13];
+    [enc setBuffer:(h->buf_line_meta    ?: dummy) offset:0 atIndex:14];
+    [enc setBuffer:(h->buf_line_rad_sig ?: dummy) offset:0 atIndex:15];
+    [enc setBuffer:(h->buf_line_vel     ?: dummy) offset:0 atIndex:16];
+    [enc setBuffer:(h->buf_tri_bfield   ?: dummy) offset:0 atIndex:17];
+    [enc setBuffer:(h->buf_tri_cont     ?: dummy) offset:0 atIndex:18];
+    [enc setBuffer:(h->buf_tri_flags    ?: dummy) offset:0 atIndex:19];
+    [enc setBuffer:out_buf offset:0 atIndex:20];
+    if (h->blasArray && h->blasArray.count > 0) {
+        for (id<MTLAccelerationStructure> blas in h->blasArray) {
+            [enc useResource:blas usage:MTLResourceUsageRead];
+        }
+    }
+}
+
+static PyObject *py_render_observer0d_stokes(PyObject *self, PyObject *args) {
+    @autoreleasepool {
+        PyObject *capsule = nullptr;
+        const char *shader_src = nullptr;
+        PyObject *obs_dict = nullptr;
+        PyObject *ref_obj = nullptr;
+        PyObject *mueller_obj = nullptr;
+        if (!PyArg_ParseTuple(args, "OsOOO", &capsule, &shader_src, &obs_dict, &ref_obj, &mueller_obj)) {
+            return nullptr;
+        }
+        auto *h = get_metal_scene_handle(capsule);
+        if (!h) return nullptr;
+        if (!ensure_stokes_psos(h, shader_src)) return nullptr;
+
+        PyArrayObject *ref_arr = (PyArrayObject *)PyArray_FROM_OTF(ref_obj, NPY_FLOAT32, NPY_ARRAY_C_CONTIGUOUS);
+        PyArrayObject *m_arr   = (PyArrayObject *)PyArray_FROM_OTF(mueller_obj, NPY_FLOAT32, NPY_ARRAY_C_CONTIGUOUS);
+        if (!ref_arr || !m_arr) { Py_XDECREF(ref_arr); Py_XDECREF(m_arr); return nullptr; }
+
+        StokesParams p;
+        fill_stokes_common_params(h, p, obs_dict, (const float *)PyArray_DATA(ref_arr), (const float *)PyArray_DATA(m_arr));
+        Py_DECREF(ref_arr); Py_DECREF(m_arr);
+
+        uint32_t total_samples = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "total_samples"));
+        p.obs_is_fibre = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "obs_is_fibre"));
+        PyObject *orig = PyDict_GetItemString(obs_dict, "origin");
+        PyObject *right = PyDict_GetItemString(obs_dict, "right");
+        PyObject *up = PyDict_GetItemString(obs_dict, "up");
+        PyObject *fwd = PyDict_GetItemString(obs_dict, "forward");
+        float rad = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "radius"));
+        float cos_max = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "cos_max"));
+        float sens = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "sensitivity"));
+        p.obs_origin_a = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(orig, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 2)), rad);
+        p.obs_right_b  = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(right, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(right, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(right, 2)), cos_max);
+        p.obs_up_c     = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(up, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(up, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(up, 2)), 0.0f);
+        p.obs_fwd_sens = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 2)), sens);
+
+        uint32_t bins = p.bins;
+        uint32_t batch = std::min(total_samples, 1024u);
+        size_t out_bytes = (size_t)batch * 4u * bins * sizeof(float);
+        id<MTLBuffer> out_buf = [h->device newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+
+        npy_intp dims[2] = {4, (npy_intp)bins};
+        PyArrayObject *out_mean = (PyArrayObject *)PyArray_ZEROS(2, dims, NPY_FLOAT64, 0);
+        PyArrayObject *out_var  = (PyArrayObject *)PyArray_ZEROS(2, dims, NPY_FLOAT64, 0);
+        double *mean_p = (double *)PyArray_DATA(out_mean);
+        double *m2_p   = (double *)PyArray_DATA(out_var);
+        uint64_t count = 0;
+
+        for (uint32_t off = 0; off < total_samples; off += batch) {
+            uint32_t cur = std::min(batch, total_samples - off);
+            p.cur_samples = cur;
+            p.sample_offset = off;
+
+            id<MTLCommandBuffer> cb = [h->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:h->pso_obs0d_stokes];
+            bind_stokes_buffers(enc, h, p, out_buf);
+            NSUInteger tg = std::min((NSUInteger)64, h->pso_obs0d_stokes.maxTotalThreadsPerThreadgroup);
+            [enc dispatchThreads:MTLSizeMake(cur, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const float *raw = (const float *)[out_buf contents];
+            size_t row_len = 4u * bins;
+            for (uint32_t s = 0; s < cur; ++s) {
+                ++count;
+                const float *r = raw + (size_t)s * row_len;
+                for (size_t i = 0; i < row_len; ++i) {
+                    double v = (double)r[i];
+                    double d = v - mean_p[i];
+                    mean_p[i] += d / (double)count;
+                    m2_p[i]   += d * (v - mean_p[i]);
+                }
+            }
+        }
+        if (count > 1) {
+            for (size_t i = 0; i < 4u * bins; ++i) m2_p[i] /= (double)(count - 1);
+        }
+        PyObject *ret = PyTuple_Pack(2, (PyObject *)out_mean, (PyObject *)out_var);
+        Py_DECREF(out_mean); Py_DECREF(out_var);
+        return ret;
+    }
+}
+
+static PyObject *py_render_pinhole_stokes(PyObject *self, PyObject *args) {
+    @autoreleasepool {
+        PyObject *capsule = nullptr;
+        const char *shader_src = nullptr;
+        PyObject *cam_dict = nullptr;
+        PyObject *ref_obj = nullptr;
+        PyObject *mueller_obj = nullptr;
+        if (!PyArg_ParseTuple(args, "OsOOO", &capsule, &shader_src, &cam_dict, &ref_obj, &mueller_obj)) {
+            return nullptr;
+        }
+        auto *h = get_metal_scene_handle(capsule);
+        if (!h) return nullptr;
+        if (!ensure_stokes_psos(h, shader_src)) return nullptr;
+
+        PyArrayObject *ref_arr = (PyArrayObject *)PyArray_FROM_OTF(ref_obj, NPY_FLOAT32, NPY_ARRAY_C_CONTIGUOUS);
+        PyArrayObject *m_arr   = (PyArrayObject *)PyArray_FROM_OTF(mueller_obj, NPY_FLOAT32, NPY_ARRAY_C_CONTIGUOUS);
+        if (!ref_arr || !m_arr) { Py_XDECREF(ref_arr); Py_XDECREF(m_arr); return nullptr; }
+
+        StokesParams p;
+        fill_stokes_common_params(h, p, cam_dict, (const float *)PyArray_DATA(ref_arr), (const float *)PyArray_DATA(m_arr));
+        Py_DECREF(ref_arr); Py_DECREF(m_arr);
+
+        p.nx = (uint32_t)PyLong_AsLong(PyDict_GetItemString(cam_dict, "nx"));
+        p.ny = (uint32_t)PyLong_AsLong(PyDict_GetItemString(cam_dict, "ny"));
+        p.cur_samples = (uint32_t)PyLong_AsLong(PyDict_GetItemString(cam_dict, "total_samples"));
+        p.sample_offset = 0;
+
+        PyObject *orig = PyDict_GetItemString(cam_dict, "origin");
+        PyObject *right = PyDict_GetItemString(cam_dict, "right");
+        PyObject *up = PyDict_GetItemString(cam_dict, "up");
+        PyObject *fwd = PyDict_GetItemString(cam_dict, "forward");
+        float sx = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_start_x"));
+        float sy = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_start_y"));
+        float dp = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "image_delta"));
+        float sens = (float)PyFloat_AsDouble(PyDict_GetItemString(cam_dict, "sensitivity"));
+
+        p.obs_origin_a = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(orig, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 2)), sx);
+        p.obs_right_b  = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(right, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(right, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(right, 2)), sy);
+        p.obs_up_c     = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(up, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(up, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(up, 2)), dp);
+        p.obs_fwd_sens = simd_make_float4((float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 0)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 1)),
+                                          (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 2)), sens);
+
+        uint32_t total_px = p.nx * p.ny;
+        size_t out_elems = (size_t)total_px * 4u * p.bins;
+        id<MTLBuffer> out_buf = [h->device newBufferWithLength:out_elems * sizeof(float) options:MTLResourceStorageModeShared];
+
+        id<MTLCommandBuffer> cb = [h->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:h->pso_pinhole_stokes];
+        bind_stokes_buffers(enc, h, p, out_buf);
+        NSUInteger tg = std::min((NSUInteger)64, h->pso_pinhole_stokes.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(total_px, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        npy_intp dims[4] = {(npy_intp)p.nx, (npy_intp)p.ny, 4, (npy_intp)p.bins};
+        PyArrayObject *out_mean = (PyArrayObject *)PyArray_EMPTY(4, dims, NPY_FLOAT64, 0);
+        double *dst = (double *)PyArray_DATA(out_mean);
+        const float *src = (const float *)[out_buf contents];
+        for (size_t i = 0; i < out_elems; ++i) dst[i] = (double)src[i];
+        return (PyObject *)out_mean;
+    }
+}
+
 static PyMethodDef MetalBackendMethods[] = {
     {"is_available", py_is_available, METH_NOARGS, "Return True if Apple Metal ray tracing is available."},
     {"device_info", py_device_info, METH_NOARGS, "Return Metal GPU device information dict."},
@@ -2573,6 +2878,8 @@ static PyMethodDef MetalBackendMethods[] = {
     {"render_observer0d", py_render_observer0d, METH_VARARGS, "Run Metal ray-tracing kernel for FibreOptic / SightLine (0D / Polychromator)."},
     {"render_observer0d_spectral", py_render_observer0d_spectral, METH_VARARGS, "Run full high-resolution spectral Metal kernel (Spectrometer / Doppler / Zeeman)."},
     {"render_fan_spectral", py_render_fan_spectral, METH_VARARGS, "Run batched multi-chord high-resolution spectral Metal kernel for a fan of FibreOptic/SightLine observers."},
+    {"render_observer0d_stokes", py_render_observer0d_stokes, METH_VARARGS, "Run polarized Stokes-Mueller 0D Metal kernel."},
+    {"render_pinhole_stokes", py_render_pinhole_stokes, METH_VARARGS, "Run polarized Stokes-Mueller 2D PinholeCamera Metal kernel."},
     {nullptr, nullptr, 0, nullptr}
 };
 

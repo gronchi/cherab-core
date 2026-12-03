@@ -18,8 +18,9 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
-from libc.math cimport sqrt
-from raysect.optical cimport Spectrum, Point3D, Vector3D
+from libc.math cimport sqrt, fmax
+from raysect.optical cimport Spectrum, Point3D, Vector3D, new_vector3d
+from raysect.optical.stokes cimport StokesSpectrum, default_reference_axis, rotation_mueller_from_axes
 
 from cherab.core.atomic cimport Line, AtomicData
 from cherab.core.species cimport Species
@@ -28,7 +29,7 @@ from cherab.core.atomic.elements import hydrogen, deuterium, tritium, helium, he
 from cherab.core.math.integrators cimport Integrator1D
 from cherab.core.utility.constants cimport BOHR_MAGNETON, HC_EV_NM
 from cherab.core.model.lineshape.doppler cimport doppler_shift, thermal_broadening
-from cherab.core.model.lineshape.gaussian cimport add_gaussian_line
+from cherab.core.model.lineshape.gaussian cimport add_gaussian_line, add_gaussian_stokes_line
 
 cimport cython
 
@@ -160,6 +161,95 @@ cdef class ZeemanTriplet(ZeemanLineShapeModel):
             spectrum = add_gaussian_line(component_radiance, shifted_wavelength, sigma, spectrum)
 
         return spectrum
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    @cython.cdivision(True)
+    cpdef StokesSpectrum add_stokes_line(
+        self,
+        double radiance,
+        Point3D point,
+        Vector3D direction,
+        StokesSpectrum stokes,
+        Vector3D ref_axis,
+    ):
+        """
+        Add the full polarized normal-Zeeman triplet Stokes emission (I, Q, U, V)
+        rotated from the local projected magnetic-field basis into ``ref_axis``.
+        """
+        cdef double ts, sigma, shifted_wavelength, photon_energy, b_magn
+        cdef double cos_t, cos_sqr, sin_sqr, sin_t, inv_sin
+        cdef double I_comp, Q_loc, V_comp, c2, s2
+        cdef double R[16]
+        cdef Vector3D ion_velocity, b_field, k_hat, b_hat, e_par
+
+        ts = self.target_species.distribution.effective_temperature(point.x, point.y, point.z)
+        if ts <= 0.0:
+            return stokes
+
+        ion_velocity = self.target_species.distribution.bulk_velocity(point.x, point.y, point.z)
+        k_hat = direction.normalise()
+        shifted_wavelength = doppler_shift(self.wavelength, k_hat, ion_velocity)
+        sigma = thermal_broadening(self.wavelength, ts, self.line.element.atomic_weight)
+
+        b_field = self.plasma.get_b_field().evaluate(point.x, point.y, point.z)
+        b_magn = b_field.get_length()
+        if b_magn == 0.0:
+            if self._polarisation == NO_POLARISATION:
+                return add_gaussian_stokes_line(radiance, 0.0, 0.0, 0.0, shifted_wavelength, sigma, stokes)
+            return add_gaussian_stokes_line(0.5 * radiance, 0.0, 0.0, 0.0, shifted_wavelength, sigma, stokes)
+
+        b_hat = new_vector3d(b_field.x / b_magn, b_field.y / b_magn, b_field.z / b_magn)
+        cos_t = b_hat.dot(k_hat)
+        if cos_t > 1.0:
+            cos_t = 1.0
+        elif cos_t < -1.0:
+            cos_t = -1.0
+        cos_sqr = cos_t * cos_t
+        sin_sqr = fmax(0.0, 1.0 - cos_sqr)
+        sin_t = sqrt(sin_sqr)
+
+        if sin_t > 1e-9:
+            inv_sin = 1.0 / sin_t
+            e_par = new_vector3d(
+                (b_hat.x - cos_t * k_hat.x) * inv_sin,
+                (b_hat.y - cos_t * k_hat.y) * inv_sin,
+                (b_hat.z - cos_t * k_hat.z) * inv_sin,
+            )
+        else:
+            e_par = default_reference_axis(k_hat)
+
+        rotation_mueller_from_axes(k_hat, e_par, ref_axis, R)
+        c2 = R[5]
+        s2 = R[9]  # -sin(2*phi)
+
+        # pi component: I = Q_loc = 0.5 * sin^2(theta_B) * radiance, U_loc = V = 0
+        if self._polarisation != SIGMA_POLARISATION:
+            I_comp = 0.5 * sin_sqr * radiance
+            Q_loc = I_comp
+            stokes = add_gaussian_stokes_line(
+                I_comp, c2 * Q_loc, s2 * Q_loc, 0.0, shifted_wavelength, sigma, stokes
+            )
+
+        # sigma +/- components: I = 0.25*(1+cos^2)*rad, Q_loc = -0.25*sin^2*rad, V = +/- 0.5*cos*rad
+        if self._polarisation != PI_POLARISATION:
+            I_comp = 0.25 * (1.0 + cos_sqr) * radiance
+            Q_loc = -0.25 * sin_sqr * radiance
+            V_comp = 0.5 * cos_t * radiance
+            photon_energy = HC_EV_NM / self.wavelength
+
+            shifted_wavelength = doppler_shift(HC_EV_NM / (photon_energy - BOHR_MAGNETON * b_magn), k_hat, ion_velocity)
+            stokes = add_gaussian_stokes_line(
+                I_comp, c2 * Q_loc, s2 * Q_loc, -V_comp, shifted_wavelength, sigma, stokes
+            )
+
+            shifted_wavelength = doppler_shift(HC_EV_NM / (photon_energy + BOHR_MAGNETON * b_magn), k_hat, ion_velocity)
+            stokes = add_gaussian_stokes_line(
+                I_comp, c2 * Q_loc, s2 * Q_loc, V_comp, shifted_wavelength, sigma, stokes
+            )
+
+        return stokes
 
 
 cdef class ParametrisedZeemanTriplet(ZeemanLineShapeModel):

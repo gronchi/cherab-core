@@ -20,10 +20,14 @@ from raysect.core import AffineMatrix3D, Point3D, Vector3D
 from raysect.optical import ConstantSF, Ray, World
 from raysect.optical.material import (
     AbsorbingSurface,
+    AnisotropicRoughConductor,
     Conductor,
     Dielectric,
     Lambert,
+    MeasuredMuellerBRDF,
+    PolarisedMixture,
     RoughConductor,
+    ThinFilmConductor,
     UniformSurfaceEmitter,
     VolumeTransform,
 )
@@ -52,6 +56,10 @@ MAT_CONDUCTOR = 2
 MAT_LAMBERT = 3
 MAT_DIELECTRIC = 4
 MAT_UNIFORM_EMITTER = 5
+MAT_POLARISED_MIXTURE = 6
+MAT_THIN_FILM_CONDUCTOR = 7
+MAT_ANISOTROPIC_ROUGH_CONDUCTOR = 8
+MAT_MEASURED_MUELLER_BRDF = 9
 
 MAX_GPU_CHANNELS = 16
 
@@ -689,6 +697,22 @@ class GPUSceneCompiler:
                     mat_types_list.append(MAT_UNIFORM_EMITTER)
                     mat_rough_list.append(0.0)
                     has_optical_materials = True
+                elif isinstance(mat, PolarisedMixture):
+                    mat_types_list.append(MAT_POLARISED_MIXTURE)
+                    mat_rough_list.append(float(mat._roughness_x))
+                    has_optical_materials = True
+                elif isinstance(mat, ThinFilmConductor):
+                    mat_types_list.append(MAT_THIN_FILM_CONDUCTOR)
+                    mat_rough_list.append(float(mat.roughness))
+                    has_optical_materials = True
+                elif isinstance(mat, AnisotropicRoughConductor):
+                    mat_types_list.append(MAT_ANISOTROPIC_ROUGH_CONDUCTOR)
+                    mat_rough_list.append(float(mat.roughness_x))
+                    has_optical_materials = True
+                elif isinstance(mat, MeasuredMuellerBRDF):
+                    mat_types_list.append(MAT_MEASURED_MUELLER_BRDF)
+                    mat_rough_list.append(float(mat.lobe_roughness))
+                    has_optical_materials = True
                 else:
                     raise UnsupportedGPUSceneError(
                         f"Unsupported material type for GPU backend: {type(mat).__name__}."
@@ -1037,15 +1061,17 @@ class GPUSceneCompiler:
         min_wavelength: float,
         max_wavelength: float,
         bins: int,
+        allow_optical: bool = False,
     ) -> CompiledSpectralData:
         """
         Compile full high-resolution spectral data (arbitrary ``bins``) for
         ``Spectrometer`` / ``SpectralRadiancePipeline0D`` / ``SpectralPowerPipeline0D``
         and Doppler/Zeeman-resolved ``Polychromator`` tracing.
         """
-        if scene.has_optical_materials:
+        if scene.has_optical_materials and not allow_optical:
             raise UnsupportedGPUSceneError(
-                "Dielectric / UniformSurfaceEmitter materials are not supported in the plasma spectral kernel."
+                "Dielectric / UniformSurfaceEmitter / PolarisedMixture / ThinFilmConductor "
+                "materials are not supported in the scalar plasma spectral kernel."
             )
         if bins <= 0:
             raise UnsupportedGPUSceneError(f"Invalid spectral bins: {bins}.")
@@ -1075,6 +1101,96 @@ class GPUSceneCompiler:
                 mat_nk_offsets[idx] = nk_cursor
                 nk_chunks.append(nk)
                 nk_cursor += n_knots
+            elif isinstance(mat, Dielectric):
+                ni_k = np.asarray(mat.index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                ne_k = np.asarray(mat.external_index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                nk = np.stack([ni_k, ne_k], axis=-1)
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += n_knots
+            elif isinstance(mat, UniformSurfaceEmitter):
+                em_k = np.asarray(mat.emission_spectrum.sample(pad_min, pad_max, n_knots), dtype=np.float32) * np.float32(mat.scale)
+                nk = np.stack([em_k, np.zeros_like(em_k)], axis=-1)
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += n_knots
+            elif isinstance(mat, PolarisedMixture):
+                n_k = np.asarray(mat.index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                k_k = np.asarray(mat.extinction.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                extra = np.array(
+                    [[float(mat.specular_fraction), float(mat.diffuse_albedo)],
+                     [float(mat.depolarisation), 0.0]],
+                    dtype=np.float32,
+                )
+                nk = np.concatenate([np.stack([n_k, k_k], axis=-1), extra], axis=0)
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += n_knots + 2
+            elif isinstance(mat, ThinFilmConductor):
+                n_sub = np.asarray(mat.index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                k_sub = np.asarray(mat.extinction.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                n_flm = np.asarray(mat.film_index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                if mat.film_extinction is not None:
+                    k_flm = np.asarray(mat.film_extinction.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                else:
+                    k_flm = np.zeros(n_knots, dtype=np.float32)
+                extra = np.array([[float(mat.thickness_nm), 0.0]], dtype=np.float32)
+                nk = np.concatenate(
+                    [np.stack([n_sub, k_sub], axis=-1), np.stack([n_flm, k_flm], axis=-1), extra],
+                    axis=0,
+                )
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += 2 * n_knots + 1
+            elif isinstance(mat, AnisotropicRoughConductor):
+                n_k = np.asarray(mat.index.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                k_k = np.asarray(mat.extinction.sample(pad_min, pad_max, n_knots), dtype=np.float32)
+                if mat.tangent is not None:
+                    tx, ty, tz, has_t = float(mat.tangent.x), float(mat.tangent.y), float(mat.tangent.z), 1.0
+                else:
+                    tx, ty, tz, has_t = 0.0, 0.0, 0.0, 0.0
+                extra = np.array(
+                    [[float(mat.roughness_y), float(mat.depolarisation)],
+                     [tx, ty],
+                     [tz, has_t]],
+                    dtype=np.float32,
+                )
+                nk = np.concatenate([np.stack([n_k, k_k], axis=-1), extra], axis=0)
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += n_knots + 3
+            elif isinstance(mat, MeasuredMuellerBRDF):
+                # Pre-interpolate wavelength dimension to mid-wavelength of spectral window
+                wl_mid = 0.5 * (float(min_wavelength) + float(max_wavelength))
+                n_ti = int(len(mat.theta_i))
+                n_to = int(len(mat.theta_o))
+                n_dp = 0 if mat.delta_phi is None else int(len(mat.delta_phi))
+                n_dp_eff = max(1, n_dp)
+
+                # Interpolate mueller_table along axis 0 (wavelength)
+                wls_t = mat.wavelengths
+                if len(wls_t) == 1 or wl_mid <= wls_t[0]:
+                    m_mid = mat.mueller_table[0]
+                elif wl_mid >= wls_t[-1]:
+                    m_mid = mat.mueller_table[-1]
+                else:
+                    j = int(np.searchsorted(wls_t, wl_mid, side="right")) - 1
+                    j = max(0, min(len(wls_t) - 2, j))
+                    tw = (wl_mid - wls_t[j]) / (wls_t[j + 1] - wls_t[j])
+                    m_mid = (1.0 - tw) * mat.mueller_table[j] + tw * mat.mueller_table[j + 1]
+
+                m_flat = np.ascontiguousarray(m_mid, dtype=np.float32).reshape(n_ti * n_to * n_dp_eff * 8, 2)
+                hdr = np.array([[float(n_ti), float(n_to)], [float(n_dp), float(mat.lobe_weight)]], dtype=np.float32)
+                g_ti = np.stack([mat.theta_i.astype(np.float32), np.zeros(n_ti, dtype=np.float32)], axis=-1)
+                g_to = np.stack([mat.theta_o.astype(np.float32), np.zeros(n_to, dtype=np.float32)], axis=-1)
+                parts = [hdr, g_ti, g_to]
+                if n_dp > 0:
+                    parts.append(np.stack([mat.delta_phi.astype(np.float32), np.zeros(n_dp, dtype=np.float32)], axis=-1))
+                parts.append(m_flat)
+                nk = np.concatenate(parts, axis=0)
+                mat_nk_offsets[idx] = nk_cursor
+                nk_chunks.append(nk)
+                nk_cursor += int(nk.shape[0])
 
         nk_table = (
             np.ascontiguousarray(np.concatenate(nk_chunks, axis=0), dtype=np.float32)

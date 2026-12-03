@@ -18,6 +18,8 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
+from raysect.optical cimport Point3D, Vector3D
+from raysect.optical.stokes cimport StokesSpectrum
 from cherab.core.atomic.zeeman cimport ZeemanStructure
 from cherab.core.model.lineshape.base cimport LineShapeModel
 
@@ -31,7 +33,7 @@ cdef class ZeemanLineShapeModel(LineShapeModel):
 
 cdef class ZeemanTriplet(ZeemanLineShapeModel):
 
-    pass
+    cpdef StokesSpectrum add_stokes_line(self, double radiance, Point3D point, Vector3D direction, StokesSpectrum stokes, Vector3D ref_axis)
 
 
 cdef class ParametrisedZeemanTriplet(ZeemanLineShapeModel):

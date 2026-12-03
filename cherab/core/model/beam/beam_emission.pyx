@@ -127,6 +127,26 @@ cdef class BeamEmissionLine(BeamModel):
         return self._lineshape.add_line(radiance, beam_point, plasma_point,
                                         beam_direction, observation_direction, spectrum)
 
+    def emission_stokes(self, Point3D beam_point, Point3D plasma_point, Vector3D beam_direction,
+                        Vector3D observation_direction, object stokes, Vector3D ref_axis):
+        """Accumulate polarized Stokes MSE/BES beam emission."""
+        cdef double beam_density, rate, radiance
+        cdef Vector3D beam_velocity
+
+        if self._rates_list is None:
+            self._populate_cache()
+
+        beam_density = self._beam.density(beam_point.x, beam_point.y, beam_point.z)
+        if beam_density == 0.0:
+            return stokes
+
+        beam_velocity = beam_direction.normalise().mul(evamu_to_ms(self._beam.get_energy()))
+        rate = self._beam_emission_rate(plasma_point.x, plasma_point.y, plasma_point.z, beam_velocity)
+        radiance = RECIP_4_PI * beam_density * rate
+        return self._lineshape.add_stokes_line(
+            radiance, beam_point, plasma_point, beam_direction, observation_direction, stokes, ref_axis
+        )
+
     @cython.cdivision(True)
     cdef double _beam_emission_rate(self, double x, double y, double z, Vector3D beam_velocity) except? -1e999:
         """

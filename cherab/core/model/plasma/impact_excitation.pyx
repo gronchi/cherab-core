@@ -173,6 +173,38 @@ cdef class ExcitationLine(PlasmaModel):
         radiance = RECIP_4_PI * pec * ne * ni
         return self._lineshape.add_line(radiance, point, direction, spectrum)
 
+    def emission_stokes(self, Point3D point, Vector3D direction, object stokes, Vector3D ref_axis):
+        """Accumulate polarized Stokes emission for this excitation line."""
+        cdef double px = point.x
+        cdef double py = point.y
+        cdef double pz = point.z
+        cdef double ne, ni, te, pec, radiance
+
+        if self._target_species is None:
+            self._populate_cache()
+
+        ne = self._electron_distribution.density(px, py, pz)
+        if ne <= 0.0:
+            return stokes
+
+        te = self._electron_distribution.effective_temperature(px, py, pz)
+        if te <= 0.0:
+            return stokes
+
+        ni = self._target_dist.density(px, py, pz)
+        if ni <= 0.0:
+            return stokes
+
+        pec = self._rates.evaluate(ne, te)
+        radiance = RECIP_4_PI * pec * ne * ni
+        if hasattr(self._lineshape, "add_stokes_line"):
+            return self._lineshape.add_stokes_line(radiance, point, direction, stokes, ref_axis)
+        spec = stokes.to_spectrum()
+        spec.clear()
+        spec = self._lineshape.add_line(radiance, point, direction, spec)
+        stokes.samples[0, :] += spec.samples
+        return stokes
+
     cdef int _populate_cache(self) except -1:
 
         # sanity checks

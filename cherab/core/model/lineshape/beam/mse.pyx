@@ -18,8 +18,9 @@
 # See the Licence for the specific language governing permissions and limitations
 # under the Licence.
 
-from libc.math cimport fabs, sqrt
-from raysect.optical cimport Spectrum, Point3D, Vector3D
+from libc.math cimport fabs, sqrt, fmax
+from raysect.optical cimport Spectrum, Point3D, Vector3D, new_vector3d
+from raysect.optical.stokes cimport StokesSpectrum, default_reference_axis, rotation_mueller_from_axes
 
 from cherab.core.plasma cimport Plasma
 from cherab.core.beam cimport Beam
@@ -27,7 +28,7 @@ from cherab.core.atomic cimport AtomicData
 from cherab.core.atomic cimport Line
 from cherab.core.math.function cimport autowrap_function1d, autowrap_function2d
 from cherab.core.utility.constants cimport ATOMIC_MASS, ELEMENTARY_CHARGE
-from cherab.core.model.lineshape.gaussian cimport add_gaussian_line
+from cherab.core.model.lineshape.gaussian cimport add_gaussian_line, add_gaussian_stokes_line
 from cherab.core.model.lineshape.doppler cimport thermal_broadening, doppler_shift
 
 cimport cython
@@ -133,3 +134,111 @@ cdef class BeamEmissionMultiplet(BeamLineShapeModel):
         spectrum = add_gaussian_line(intensity_pi * intensity_pi4, central_wavelength - 4 * stark_split, sigma, spectrum)
 
         return spectrum
+
+    def add_stokes_line(
+        self,
+        double radiance,
+        Point3D beam_point,
+        Point3D plasma_point,
+        Vector3D beam_direction,
+        Vector3D observation_direction,
+        StokesSpectrum stokes,
+        Vector3D ref_axis,
+    ):
+        """
+        Add the full polarized Motional Stark Effect (MSE) multiplet Stokes emission:
+        pi components (pi2, pi3, pi4) are linearly polarized parallel to the projected
+        Lorentz electric field E = v_beam x B, while sigma components (sigma0, sigma1)
+        are linearly polarized perpendicular to E_perp.
+        """
+        cdef:
+            double x = plasma_point.x
+            double y = plasma_point.y
+            double z = plasma_point.z
+            Plasma plasma = self.beam.get_plasma()
+            double te, ne, beam_energy, e_field_mag, stark_split
+            double natural_wavelength, central_wavelength, beam_ion_mass, beam_temperature, sigma
+            double sigma_to_pi, d, intensity_sig, intensity_pi
+            double s1_to_s0, intensity_s0, intensity_s1
+            double pi2_to_pi3, pi4_to_pi3, intensity_pi3, intensity_pi2, intensity_pi4
+            double cos_e, sin_e, inv_sin, c2, s2, comp_I
+            double R[16]
+            Vector3D b_field, beam_velocity, e_vec, k_hat, e_hat, e_par
+
+        te = plasma.get_electron_distribution().effective_temperature(x, y, z)
+        if te <= 0.0:
+            return stokes
+
+        ne = plasma.get_electron_distribution().density(x, y, z)
+        if ne <= 0.0:
+            return stokes
+
+        beam_energy = self.beam.get_energy()
+        b_field = plasma.get_b_field().evaluate(x, y, z)
+        beam_velocity = beam_direction.normalise().mul(evamu_to_ms(beam_energy))
+        e_vec = beam_velocity.cross(b_field)
+        e_field_mag = e_vec.get_length()
+        stark_split = fabs(STARK_SPLITTING_FACTOR * e_field_mag)
+
+        k_hat = observation_direction.normalise()
+        natural_wavelength = self.wavelength
+        central_wavelength = doppler_shift(natural_wavelength, k_hat, beam_velocity)
+        beam_ion_mass = self.beam.get_element().atomic_weight
+        beam_temperature = self.beam.get_temperature()
+        sigma = thermal_broadening(self.wavelength, beam_temperature, beam_ion_mass)
+
+        # Project Lorentz E-field perpendicular to k_hat for pi (|| E_perp) and sigma (perp E_perp)
+        if e_field_mag > 1e-12:
+            e_hat = new_vector3d(e_vec.x / e_field_mag, e_vec.y / e_field_mag, e_vec.z / e_field_mag)
+            cos_e = e_hat.dot(k_hat)
+            sin_e = sqrt(fmax(0.0, 1.0 - cos_e * cos_e))
+            if sin_e > 1e-9:
+                inv_sin = 1.0 / sin_e
+                e_par = new_vector3d(
+                    (e_hat.x - cos_e * k_hat.x) * inv_sin,
+                    (e_hat.y - cos_e * k_hat.y) * inv_sin,
+                    (e_hat.z - cos_e * k_hat.z) * inv_sin,
+                )
+            else:
+                e_par = default_reference_axis(k_hat)
+        else:
+            e_par = default_reference_axis(k_hat)
+
+        rotation_mueller_from_axes(k_hat, e_par, ref_axis, R)
+        c2 = R[5]
+        s2 = R[9]
+
+        sigma_to_pi = self._sigma_to_pi.evaluate(ne, beam_energy)
+        d = 1.0 / (1.0 + sigma_to_pi)
+        intensity_sig = sigma_to_pi * d * radiance
+        intensity_pi = 0.5 * d * radiance
+
+        # Sigma lines: Q_loc = -I_comp (perpendicular to E_perp)
+        s1_to_s0 = self._sigma1_to_sigma0.evaluate(ne)
+        intensity_s0 = 1.0 / (s1_to_s0 + 1.0)
+        intensity_s1 = 0.5 * s1_to_s0 * intensity_s0
+
+        comp_I = intensity_sig * intensity_s0
+        stokes = add_gaussian_stokes_line(comp_I, -c2 * comp_I, -s2 * comp_I, 0.0, central_wavelength, sigma, stokes)
+        comp_I = intensity_sig * intensity_s1
+        stokes = add_gaussian_stokes_line(comp_I, -c2 * comp_I, -s2 * comp_I, 0.0, central_wavelength + stark_split, sigma, stokes)
+        stokes = add_gaussian_stokes_line(comp_I, -c2 * comp_I, -s2 * comp_I, 0.0, central_wavelength - stark_split, sigma, stokes)
+
+        # Pi lines: Q_loc = +I_comp (parallel to E_perp)
+        pi2_to_pi3 = self._pi2_to_pi3.evaluate(ne)
+        pi4_to_pi3 = self._pi4_to_pi3.evaluate(ne)
+        intensity_pi3 = 1.0 / (1.0 + pi2_to_pi3 + pi4_to_pi3)
+        intensity_pi2 = pi2_to_pi3 * intensity_pi3
+        intensity_pi4 = pi4_to_pi3 * intensity_pi3
+
+        comp_I = intensity_pi * intensity_pi2
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength + 2 * stark_split, sigma, stokes)
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength - 2 * stark_split, sigma, stokes)
+        comp_I = intensity_pi * intensity_pi3
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength + 3 * stark_split, sigma, stokes)
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength - 3 * stark_split, sigma, stokes)
+        comp_I = intensity_pi * intensity_pi4
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength + 4 * stark_split, sigma, stokes)
+        stokes = add_gaussian_stokes_line(comp_I, c2 * comp_I, s2 * comp_I, 0.0, central_wavelength - 4 * stark_split, sigma, stokes)
+
+        return stokes

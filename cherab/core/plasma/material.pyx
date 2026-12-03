@@ -19,6 +19,7 @@
 from libc.math cimport sqrt, floor
 import numpy as np
 cimport numpy as np
+from libc.math cimport ceil
 from raysect.core.boundingbox cimport BoundingBox2D
 from raysect.core.math.affinematrix cimport _mat4_is_identity
 from raysect.core.math.function.float.function3d.constant cimport Constant3D
@@ -901,5 +902,75 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
             spectrum = model.emission(point, direction, spectrum)
 
         return spectrum
+
+    def integrate_stokes(
+        self,
+        object stokes,
+        World world,
+        Ray ray,
+        Primitive primitive,
+        Point3D start_point,
+        Point3D end_point,
+        AffineMatrix3D world_to_primitive,
+        AffineMatrix3D primitive_to_world,
+        Vector3D ref_axis,
+    ):
+        """Integrate polarized Stokes volume emission along [start_point, end_point]."""
+        cdef double length, step, ds, t
+        cdef int intervals, k
+        cdef Point3D p0, p1, p_w, p_loc
+        cdef Vector3D k_fwd_w, k_fwd_loc, ref_loc, seg_dir
+        cdef AffineMatrix3D w2p
+        cdef object s_prev, s_cur, spec_tmp
+
+        if not self._cache_loaded:
+            self._populate_cache()
+
+        seg_dir = start_point.vector_to(end_point)
+        length = seg_dir.length
+        if length <= 0.0:
+            return stokes
+
+        step = getattr(self.integrator, "step", 0.01)
+        if step <= 0.0:
+            step = 0.01
+        intervals = max(1, <int> ceil(length / step))
+        ds = length / intervals
+
+        # Forward photon direction is opposite to backward ray direction
+        k_fwd_w = (-ray.direction).normalise()
+        w2p = self._plasma.to_local()
+        k_fwd_loc = k_fwd_w.transform(w2p).normalise()
+        ref_loc = ref_axis.transform(w2p).normalise()
+
+        def _eval_point(Point3D pt_world):
+            cdef Point3D pt_l = pt_world.transform(w2p)
+            out = stokes.new_stokes_spectrum()
+            out.reference_axis = ref_loc
+            for model in self._models:
+                if hasattr(model, "emission_stokes"):
+                    out = model.emission_stokes(pt_l, k_fwd_loc, out, ref_loc)
+                else:
+                    spec_tmp = ray.new_spectrum()
+                    spec_tmp = model.emission(pt_l, k_fwd_loc, spec_tmp)
+                    out.samples[0, :] += spec_tmp.samples
+            return out
+
+        # Trapezoidal integration along the ray segment
+        p_w = start_point
+        s_prev = _eval_point(p_w)
+        for k in range(1, intervals + 1):
+            t = (<double> k) / (<double> intervals)
+            p_w = new_point3d(
+                start_point.x + t * seg_dir.x,
+                start_point.y + t * seg_dir.y,
+                start_point.z + t * seg_dir.z,
+            )
+            s_cur = _eval_point(p_w)
+            stokes.samples += 0.5 * ds * (s_prev.samples + s_cur.samples)
+            s_prev = s_cur
+
+        stokes.reference_axis = ref_axis
+        return stokes
 
 

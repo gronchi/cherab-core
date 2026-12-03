@@ -52,8 +52,12 @@ constexpr uint32_t MAT_ABSORBING       = 0u;
 constexpr uint32_t MAT_ROUGH_CONDUCTOR = 1u;
 constexpr uint32_t MAT_CONDUCTOR       = 2u;
 constexpr uint32_t MAT_LAMBERT         = 3u;
-constexpr uint32_t MAT_DIELECTRIC      = 4u;
-constexpr uint32_t MAT_UNIFORM_EMITTER = 5u;
+constexpr uint32_t MAT_DIELECTRIC          = 4u;
+constexpr uint32_t MAT_UNIFORM_EMITTER     = 5u;
+constexpr uint32_t MAT_POLARISED_MIXTURE           = 6u;
+constexpr uint32_t MAT_THIN_FILM_CONDUCTOR         = 7u;
+constexpr uint32_t MAT_ANISOTROPIC_ROUGH_CONDUCTOR = 8u;
+constexpr uint32_t MAT_MEASURED_MUELLER_BRDF       = 9u;
 
 constexpr uint32_t OBS_PINHOLE    = 0u;
 constexpr uint32_t OBS_FIBREOPTIC = 1u;

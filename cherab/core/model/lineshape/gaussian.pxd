@@ -19,10 +19,12 @@
 # under the Licence.
 
 from raysect.optical cimport Spectrum
+from raysect.optical.stokes cimport StokesSpectrum
 from cherab.core.model.lineshape.base cimport LineShapeModel
 
 
 cpdef Spectrum add_gaussian_line(double radiance, double wavelength, double sigma, Spectrum spectrum)
+cpdef StokesSpectrum add_gaussian_stokes_line(double I, double Q, double U, double V, double wavelength, double sigma, StokesSpectrum stokes)
 
 
 cdef class GaussianLine(LineShapeModel):

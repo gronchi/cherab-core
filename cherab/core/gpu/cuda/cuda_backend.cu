@@ -17,6 +17,7 @@
 #include "cuda_plasma_kernels.cuh"
 #include "cuda_spectral_kernels.cuh"
 #include "cuda_optical_kernels.cuh"
+#include "cuda_stokes_kernels.cuh"
 
 using namespace cherab_cuda;
 
@@ -2218,6 +2219,245 @@ static PyObject *py_render_pinhole_optical_hero4(PyObject *self, PyObject *args)
     return ret;
 }
 
+static void fill_stokes_common_params_cuda(const CudaSceneHandle *h, StokesParams &p, PyObject *obs_dict,
+                                           const float *ref3, const float *m16) {
+    memset(&p, 0, sizeof(StokesParams));
+    p.bins             = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "bins"));
+    p.max_depth        = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "max_depth"));
+    p.min_wavelength   = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "min_wavelength"));
+    p.max_wavelength   = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "max_wavelength"));
+    p.delta_wavelength = (p.max_wavelength - p.min_wavelength) / (float)p.bins;
+    p.seed             = (uint32_t)PyLong_AsUnsignedLong(PyDict_GetItemString(obs_dict, "seed"));
+
+    p.has_plasma    = h->has_plasma;
+    p.n_lines       = h->spec_n_lines;
+    p.has_continuum = h->spec_has_cont;
+    p.has_bfield    = h->spec_has_bfield;
+    p.grid_dim      = h->grid_dim;
+    p.cyl_r_out     = h->cyl_r_out;
+    p.cyl_r_in      = h->cyl_r_in;
+    p.cyl_z_min     = h->cyl_z_min;
+    p.cyl_z_max     = h->cyl_z_max;
+    p.mesh_r_min    = h->mesh_r_min;
+    p.mesh_r_max    = h->mesh_r_max;
+    p.mesh_z_min    = h->mesh_z_min;
+    p.mesh_z_max    = h->mesh_z_max;
+    p.w2p_row0      = h->w2p_row0;
+    p.w2p_row1      = h->w2p_row1;
+    p.w2p_row2      = h->w2p_row2;
+
+    p.det_ref_axis = make_f4(ref3[0], ref3[1], ref3[2], 0.0f);
+    p.det_m0 = make_f4(m16[0],  m16[1],  m16[2],  m16[3]);
+    p.det_m1 = make_f4(m16[4],  m16[5],  m16[6],  m16[7]);
+    p.det_m2 = make_f4(m16[8],  m16[9],  m16[10], m16[11]);
+    p.det_m3 = make_f4(m16[12], m16[13], m16[14], m16[15]);
+}
+
+static PyObject *py_render_observer0d_stokes(PyObject *self, PyObject *args) {
+    PyObject *capsule = nullptr;
+    const char *shader_src = nullptr;
+    PyObject *obs_dict = nullptr;
+    PyObject *ref_obj = nullptr;
+    PyObject *mueller_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OsOOO", &capsule, &shader_src, &obs_dict, &ref_obj, &mueller_obj)) {
+        return nullptr;
+    }
+    (void)shader_src;
+    auto *h = get_cuda_scene_handle(capsule);
+    if (!h) return nullptr;
+
+    PyArrayObject *ref_arr = as_contig(ref_obj, NPY_FLOAT32);
+    PyArrayObject *m_arr   = as_contig(mueller_obj, NPY_FLOAT32);
+    if (!ref_arr || !m_arr) { Py_XDECREF(ref_arr); Py_XDECREF(m_arr); return nullptr; }
+
+    StokesParams p;
+    fill_stokes_common_params_cuda(h, p, obs_dict, (const float *)PyArray_DATA(ref_arr), (const float *)PyArray_DATA(m_arr));
+    Py_DECREF(ref_arr); Py_DECREF(m_arr);
+
+    uint32_t total_samples = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "total_samples"));
+    p.obs_is_fibre = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "obs_is_fibre"));
+    PyObject *orig  = PyDict_GetItemString(obs_dict, "origin");
+    PyObject *right = PyDict_GetItemString(obs_dict, "right");
+    PyObject *up    = PyDict_GetItemString(obs_dict, "up");
+    PyObject *fwd   = PyDict_GetItemString(obs_dict, "forward");
+    float rad     = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "radius"));
+    float cos_max = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "cos_max"));
+    float sens    = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "sensitivity"));
+    p.obs_origin_a = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(orig, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 2)), rad);
+    p.obs_right_b  = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(right, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(right, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(right, 2)), cos_max);
+    p.obs_up_c     = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(up, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(up, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(up, 2)), 0.0f);
+    p.obs_fwd_sens = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 2)), sens);
+
+    uint32_t bins = p.bins;
+    uint32_t batch = (total_samples < 1024u) ? total_samples : 1024u;
+    size_t out_floats = (size_t)batch * 4u * bins;
+    if (!check_cuda_py(h->scratch_spectra.ensure(out_floats * sizeof(float)), "CUDA Stokes 0D scratch alloc failed")) {
+        return nullptr;
+    }
+    std::vector<float> host_buf(out_floats, 0.0f);
+
+    npy_intp dims[2] = {4, (npy_intp)bins};
+    PyArrayObject *out_mean = (PyArrayObject *)PyArray_ZEROS(2, dims, NPY_FLOAT64, 0);
+    PyArrayObject *out_var  = (PyArrayObject *)PyArray_ZEROS(2, dims, NPY_FLOAT64, 0);
+    double *mean_p = (double *)PyArray_DATA(out_mean);
+    double *m2_p   = (double *)PyArray_DATA(out_var);
+    uint64_t count = 0;
+
+    BVHAccelView accel = h->accel_view();
+    for (uint32_t off = 0; off < total_samples; off += batch) {
+        uint32_t cur = ((total_samples - off) < batch) ? (total_samples - off) : batch;
+        p.cur_samples = cur;
+        p.sample_offset = off;
+
+        dim3 block(128u, 1u, 1u);
+        dim3 grid((cur + 127u) / 128u, 1u, 1u);
+        cudaError_t err = cudaSuccess;
+        Py_BEGIN_ALLOW_THREADS
+        render_observer0d_stokes_kernel<<<grid, block>>>(
+            accel, p,
+            h->buf_instances.as<InstanceInfo>(), h->buf_meshes.as<MeshInfo>(),
+            h->buf_verts_3d.as<float3>(), h->buf_tris_3d.as<uint3>(),
+            h->buf_vnorms_3d.as<float3>(), h->buf_vnorm_tris.as<uint3>(),
+            h->buf_materials.as<MaterialInfo>(), h->buf_nk_table.as<float2>(),
+            h->buf_grid_off.as<uint32_t>(), h->buf_grid_tris.as<uint32_t>(),
+            h->buf_verts_2d.as<float2>(), h->buf_tris_2d.as<uint3>(),
+            h->buf_line_meta.as<LineMeta>(), h->buf_line_rad_sig.as<float4>(),
+            h->buf_line_vel.as<float4>(), h->buf_tri_bfield.as<float4>(),
+            h->buf_tri_cont.as<float>(), h->buf_tri_flags.as<uint8_t>(),
+            h->scratch_spectra.as<float>()
+        );
+        err = cudaGetLastError();
+        if (err == cudaSuccess) err = cudaDeviceSynchronize();
+        if (err == cudaSuccess) err = h->scratch_spectra.download(host_buf.data(), (size_t)cur * 4u * bins * sizeof(float));
+        Py_END_ALLOW_THREADS
+
+        if (!check_cuda_py(err, "CUDA observer0d Stokes kernel failed")) {
+            Py_DECREF(out_mean); Py_DECREF(out_var);
+            return nullptr;
+        }
+        size_t stride = 4u * (size_t)bins;
+        for (uint32_t s = 0; s < cur; ++s) {
+            ++count;
+            const float *row = host_buf.data() + (size_t)s * stride;
+            double inv_c = 1.0 / (double)count;
+            for (size_t k = 0; k < stride; ++k) {
+                double val = (double)row[k];
+                double d = val - mean_p[k];
+                mean_p[k] += d * inv_c;
+                m2_p[k]   += d * (val - mean_p[k]);
+            }
+        }
+    }
+    if (count > 1) {
+        double inv = 1.0 / (double)(count - 1);
+        for (size_t k = 0; k < 4u * (size_t)bins; ++k) m2_p[k] *= inv;
+    }
+    PyObject *ret = PyTuple_Pack(2, (PyObject *)out_mean, (PyObject *)out_var);
+    Py_DECREF(out_mean); Py_DECREF(out_var);
+    return ret;
+}
+
+static PyObject *py_render_pinhole_stokes(PyObject *self, PyObject *args) {
+    PyObject *capsule = nullptr;
+    const char *shader_src = nullptr;
+    PyObject *obs_dict = nullptr;
+    PyObject *ref_obj = nullptr;
+    PyObject *mueller_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OsOOO", &capsule, &shader_src, &obs_dict, &ref_obj, &mueller_obj)) {
+        return nullptr;
+    }
+    (void)shader_src;
+    auto *h = get_cuda_scene_handle(capsule);
+    if (!h) return nullptr;
+
+    PyArrayObject *ref_arr = as_contig(ref_obj, NPY_FLOAT32);
+    PyArrayObject *m_arr   = as_contig(mueller_obj, NPY_FLOAT32);
+    if (!ref_arr || !m_arr) { Py_XDECREF(ref_arr); Py_XDECREF(m_arr); return nullptr; }
+
+    StokesParams p;
+    fill_stokes_common_params_cuda(h, p, obs_dict, (const float *)PyArray_DATA(ref_arr), (const float *)PyArray_DATA(m_arr));
+    Py_DECREF(ref_arr); Py_DECREF(m_arr);
+
+    p.nx = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "nx"));
+    p.ny = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "ny"));
+    uint32_t total_spp = (uint32_t)PyLong_AsLong(PyDict_GetItemString(obs_dict, "spp"));
+    PyObject *orig  = PyDict_GetItemString(obs_dict, "origin");
+    PyObject *right = PyDict_GetItemString(obs_dict, "right");
+    PyObject *up    = PyDict_GetItemString(obs_dict, "up");
+    PyObject *fwd   = PyDict_GetItemString(obs_dict, "forward");
+    float sx = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "image_start_x"));
+    float sy = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "image_start_y"));
+    float dp = (float)PyFloat_AsDouble(PyDict_GetItemString(obs_dict, "pixel_step"));
+    p.obs_origin_a = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(orig, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(orig, 2)), sx);
+    p.obs_right_b  = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(right, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(right, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(right, 2)), sy);
+    p.obs_up_c     = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(up, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(up, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(up, 2)), dp);
+    p.obs_fwd_sens = make_f4((float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 0)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 1)),
+                             (float)PyFloat_AsDouble(PyTuple_GetItem(fwd, 2)), 1.0f);
+
+    uint32_t total_px = p.nx * p.ny;
+    uint32_t bins = p.bins;
+    size_t n_floats = (size_t)total_px * 4u * bins;
+    if (!check_cuda_py(h->scratch_spectra.ensure(n_floats * sizeof(float)), "CUDA Stokes 2D scratch alloc failed")) {
+        return nullptr;
+    }
+    std::vector<float> host_buf(n_floats, 0.0f);
+
+    p.cur_samples = total_spp;
+    p.sample_offset = 0u;
+    dim3 block(128u, 1u, 1u);
+    dim3 grid((total_px + 127u) / 128u, 1u, 1u);
+    BVHAccelView accel = h->accel_view();
+
+    cudaError_t err = cudaSuccess;
+    Py_BEGIN_ALLOW_THREADS
+    render_pinhole_stokes_kernel<<<grid, block>>>(
+        accel, p,
+        h->buf_instances.as<InstanceInfo>(), h->buf_meshes.as<MeshInfo>(),
+        h->buf_verts_3d.as<float3>(), h->buf_tris_3d.as<uint3>(),
+        h->buf_vnorms_3d.as<float3>(), h->buf_vnorm_tris.as<uint3>(),
+        h->buf_materials.as<MaterialInfo>(), h->buf_nk_table.as<float2>(),
+        h->buf_grid_off.as<uint32_t>(), h->buf_grid_tris.as<uint32_t>(),
+        h->buf_verts_2d.as<float2>(), h->buf_tris_2d.as<uint3>(),
+        h->buf_line_meta.as<LineMeta>(), h->buf_line_rad_sig.as<float4>(),
+        h->buf_line_vel.as<float4>(), h->buf_tri_bfield.as<float4>(),
+        h->buf_tri_cont.as<float>(), h->buf_tri_flags.as<uint8_t>(),
+        h->scratch_spectra.as<float>()
+    );
+    err = cudaGetLastError();
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) err = h->scratch_spectra.download(host_buf.data(), n_floats * sizeof(float));
+    Py_END_ALLOW_THREADS
+
+    if (!check_cuda_py(err, "CUDA pinhole Stokes kernel failed")) {
+        return nullptr;
+    }
+
+    npy_intp dims[4] = {(npy_intp)p.nx, (npy_intp)p.ny, 4, (npy_intp)bins};
+    PyArrayObject *out_mean = (PyArrayObject *)PyArray_ZEROS(4, dims, NPY_FLOAT64, 0);
+    PyArrayObject *out_var  = (PyArrayObject *)PyArray_ZEROS(4, dims, NPY_FLOAT64, 0);
+    double *dst = (double *)PyArray_DATA(out_mean);
+    for (size_t i = 0; i < n_floats; ++i) dst[i] = (double)host_buf[i];
+
+    PyObject *ret = PyTuple_Pack(2, (PyObject *)out_mean, (PyObject *)out_var);
+    Py_DECREF(out_mean); Py_DECREF(out_var);
+    return ret;
+}
+
 static PyMethodDef CudaBackendMethods[] = {
     {"is_available", py_is_available, METH_NOARGS, "Return True if an NVIDIA CUDA GPU is available."},
     {"device_info", py_device_info, METH_NOARGS, "Return CUDA GPU device information dict."},
@@ -2233,6 +2473,8 @@ static PyMethodDef CudaBackendMethods[] = {
     {"render_observer0d", py_render_observer0d, METH_VARARGS, "Run CUDA ray-tracing kernel for FibreOptic / SightLine (0D / Polychromator)."},
     {"render_observer0d_spectral", py_render_observer0d_spectral, METH_VARARGS, "Run full high-resolution spectral CUDA kernel."},
     {"render_fan_spectral", py_render_fan_spectral, METH_VARARGS, "Run batched multi-chord high-resolution spectral CUDA kernel."},
+    {"render_observer0d_stokes", py_render_observer0d_stokes, METH_VARARGS, "Run polarized Stokes-Mueller 0D CUDA kernel."},
+    {"render_pinhole_stokes", py_render_pinhole_stokes, METH_VARARGS, "Run polarized Stokes-Mueller 2D PinholeCamera CUDA kernel."},
     {nullptr, nullptr, 0, nullptr}
 };
 

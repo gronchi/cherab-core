@@ -75,6 +75,7 @@ except ImportError:
 _SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "plasma_trace.metal"
 _SPECTRAL_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "spectral_trace.metal"
 _OPTICAL_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "optical_trace.metal"
+_STOKES_SHADER_PATH = Path(__file__).resolve().parent / "shaders" / "stokes_trace.metal"
 
 OBS_PINHOLE = 0
 OBS_FIBREOPTIC = 1
@@ -129,6 +130,10 @@ def _load_spectral_shader_source() -> str:
 
 def _load_optical_shader_source() -> str:
     return _OPTICAL_SHADER_PATH.read_text(encoding="utf-8")
+
+
+def _load_stokes_shader_source() -> str:
+    return _STOKES_SHADER_PATH.read_text(encoding="utf-8")
 
 
 _world_topology_key = world_topology_key
@@ -265,10 +270,12 @@ class MetalEngine(RenderEngine):
             self._shader_src: Optional[str] = None
             self._spectral_shader_src: Optional[str] = None
             self._optical_shader_src: Optional[str] = None
+            self._stokes_shader_src: Optional[str] = None
         else:
             self._shader_src = ""
             self._spectral_shader_src = ""
             self._optical_shader_src = ""
+            self._stokes_shader_src = ""
 
         # Level 1 cache: world topology -> (metal_handle, CompiledGPUScene)
         self._geom_cache: Dict[Tuple, Tuple[object, CompiledGPUScene]] = {}
@@ -488,7 +495,7 @@ class MetalEngine(RenderEngine):
 
         return handle, chan_data
 
-    def _prepare_scene_and_spectral(self, world, template) -> Tuple[object, CompiledSpectralData]:
+    def _prepare_scene_and_spectral(self, world, template, allow_optical: bool = False) -> Tuple[object, CompiledSpectralData]:
         self._ensure_same_pid()
         topo_key = _world_topology_key(world)
         self._track_world_topology(world, topo_key)
@@ -525,7 +532,9 @@ class MetalEngine(RenderEngine):
 
         spec_data = self._spectral_cache.get(spec_key)
         if spec_data is None:
-            spec_data = self._compiler.compile_spectral(compiled_geom, wl_key[0], wl_key[1], wl_key[2])
+            spec_data = self._compiler.compile_spectral(
+                compiled_geom, wl_key[0], wl_key[1], wl_key[2], allow_optical=allow_optical
+            )
             self._spectral_cache[spec_key] = spec_data
             if pm is not None:
                 self._plasma_state_cache[topo_key] = cur_plasma_state
@@ -1532,6 +1541,133 @@ class MetalEngine(RenderEngine):
 
             for obs in grp:
                 obs._finalise_pipelines()
+
+    def observe_stokes(
+        self,
+        observer,
+        ref_axis: Optional[Vector3D] = None,
+        detector_mueller: Optional[np.ndarray] = None,
+        samples: Optional[int] = None,
+        max_depth: Optional[int] = None,
+    ):
+        """
+        GPU-accelerated polarized Stokes-Mueller observation for SightLine, FibreOptic,
+        and PinholeCamera observers. Falls back transparently to CPU ``observe_stokes``
+        when ``fallback=True`` and the scene or backend does not support GPU Stokes tracing.
+        """
+        from raysect.optical.ray import Ray
+        from raysect.optical.observer.stokes import (
+            StokesObservation0D,
+            StokesObservation2D,
+            observe_stokes_0d,
+            observe_stokes_2d,
+        )
+
+        def _cpu_fallback(reason: str, exc: Optional[Exception] = None):
+            if not self.fallback and exc is not None:
+                raise exc
+            if not self.fallback:
+                raise RuntimeError(reason)
+            warnings.warn(f"{type(self).__name__}.observe_stokes falling back to CPU: {reason}", RuntimeWarning, stacklevel=2)
+            if hasattr(observer, "pixels"):
+                return observe_stokes_2d(observer, ref_axis=ref_axis, detector_mueller=detector_mueller, samples=samples, max_depth=max_depth)
+            return observe_stokes_0d(observer, ref_axis=ref_axis, detector_mueller=detector_mueller, samples=samples, max_depth=max_depth)
+
+        if not self._is_backend_available() or not hasattr(self._backend, "render_observer0d_stokes"):
+            return _cpu_fallback(f"{self._backend_name} Stokes kernel unavailable")
+
+        world = observer.root
+        min_wl = float(observer.min_wavelength)
+        max_wl = float(observer.max_wavelength)
+        bins = int(observer.spectral_bins)
+        dw = (max_wl - min_wl) / bins
+        wls = np.linspace(min_wl + 0.5 * dw, max_wl - 0.5 * dw, bins)
+        n_samp = int(samples if samples is not None else observer.pixel_samples)
+        lim_depth = int(max_depth if max_depth is not None else observer.ray_max_depth)
+
+        template = Ray(Point3D(0, 0, 0), Vector3D(0, 0, 1), min_wl, max_wl, bins, max_depth=lim_depth)
+        try:
+            handle, _spec_data = self._prepare_scene_and_spectral(world, template, allow_optical=True)
+        except Exception as exc:
+            return _cpu_fallback(str(exc), exc)
+
+        if self._stokes_shader_src is None:
+            self._stokes_shader_src = _load_stokes_shader_source()
+
+        tf = observer.to_root()
+        orig = Point3D(0.0, 0.0, 0.0).transform(tf)
+        right = Vector3D(1.0, 0.0, 0.0).transform(tf).normalise()
+        up = Vector3D(0.0, 1.0, 0.0).transform(tf).normalise()
+        fwd = Vector3D(0.0, 0.0, 1.0).transform(tf).normalise()
+
+        ref_w = right if ref_axis is None else ref_axis.normalise()
+        ref_f32 = np.array([ref_w.x, ref_w.y, ref_w.z], dtype=np.float32)
+        dm = np.eye(4, dtype=np.float32) if detector_mueller is None else np.ascontiguousarray(detector_mueller, dtype=np.float32)
+        if dm.shape != (4, 4):
+            return _cpu_fallback("GPU Stokes kernel currently supports wavelength-independent (4, 4) detector_mueller")
+
+        run_seed = self._make_seed(0)
+        if hasattr(observer, "pixels"):
+            nx, ny = int(observer.pixels[0]), int(observer.pixels[1])
+            image_width = 2.0 * math.tan(0.5 * math.radians(float(observer.fov)))
+            dp = image_width / nx
+            cam_dict = {
+                "nx": nx,
+                "ny": ny,
+                "total_samples": n_samp,
+                "bins": bins,
+                "min_wavelength": min_wl,
+                "max_wavelength": max_wl,
+                "max_depth": lim_depth,
+                "seed": run_seed,
+                "origin": (orig.x, orig.y, orig.z),
+                "right": (right.x, right.y, right.z),
+                "up": (up.x, up.y, up.z),
+                "forward": (fwd.x, fwd.y, fwd.z),
+                "image_start_x": 0.5 * nx * dp,
+                "image_start_y": 0.5 * ny * dp,
+                "image_delta": dp,
+                "sensitivity": 1.0,
+            }
+            mean = self._backend.render_pinhole_stokes(handle, self._stokes_shader_src, cam_dict, ref_f32, dm)
+            return StokesObservation2D(
+                wavelengths=wls,
+                mean=mean,
+                variance=np.zeros_like(mean),
+                samples_count=n_samp,
+                delta_wavelength=dw,
+                bounces=None,
+            )
+
+        is_fibre = 1.0 if isinstance(observer, FibreOptic) else 0.0
+        rad = float(observer.radius) if is_fibre > 0.5 else 0.0
+        cos_max = math.cos(math.radians(float(observer.acceptance_angle))) if is_fibre > 0.5 else 1.0
+        obs_dict = {
+            "total_samples": n_samp,
+            "bins": bins,
+            "min_wavelength": min_wl,
+            "max_wavelength": max_wl,
+            "max_depth": lim_depth,
+            "seed": run_seed,
+            "obs_is_fibre": is_fibre,
+            "origin": (orig.x, orig.y, orig.z),
+            "right": (right.x, right.y, right.z),
+            "up": (up.x, up.y, up.z),
+            "forward": (fwd.x, fwd.y, fwd.z),
+            "radius": rad,
+            "cos_max": cos_max,
+            "sensitivity": 1.0,
+        }
+        mean, var = self._backend.render_observer0d_stokes(handle, self._stokes_shader_src, obs_dict, ref_f32, dm)
+        return StokesObservation0D(
+            wavelengths=wls,
+            mean=mean,
+            variance=var,
+            samples_count=n_samp,
+            delta_wavelength=dw,
+            reference_axis=ref_w,
+            bounces=None,
+        )
 
 
 class CUDAEngine(MetalEngine):

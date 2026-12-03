@@ -121,6 +121,42 @@ cdef class ThermalCXLine(PlasmaModel):
         radiance = RECIP_4_PI * weighted_rate * receiver_density
         return self._lineshape.add_line(radiance, point, direction, spectrum)
 
+    def emission_stokes(self, Point3D point, Vector3D direction, object stokes, Vector3D ref_axis):
+        """Accumulate polarized Stokes emission for this thermal CX line."""
+        cdef double ne, te, receiver_density, donor_density, donor_temperature, weighted_rate, radiance
+        cdef Species species
+        cdef ThermalCXPEC rate
+
+        if self._target_species is None:
+            self._populate_cache()
+
+        ne = self._plasma.electron_distribution.density(point.x, point.y, point.z)
+        if ne <= 0.0:
+            return stokes
+
+        te = self._plasma.electron_distribution.effective_temperature(point.x, point.y, point.z)
+        if te <= 0.0:
+            return stokes
+
+        receiver_density = self._target_species.distribution.density(point.x, point.y, point.z)
+        if receiver_density <= 0.0:
+            return stokes
+
+        weighted_rate = 0.0
+        for species, rate in self._rates:
+            donor_density = species.distribution.density(point.x, point.y, point.z)
+            donor_temperature = species.distribution.effective_temperature(point.x, point.y, point.z)
+            weighted_rate += donor_density * rate.evaluate(ne, te, donor_temperature)
+
+        radiance = RECIP_4_PI * weighted_rate * receiver_density
+        if hasattr(self._lineshape, "add_stokes_line"):
+            return self._lineshape.add_stokes_line(radiance, point, direction, stokes, ref_axis)
+        spec = stokes.to_spectrum()
+        spec.clear()
+        spec = self._lineshape.add_line(radiance, point, direction, spec)
+        stokes.samples[0, :] += spec.samples
+        return stokes
+
     cdef int _populate_cache(self) except -1:
 
         cdef:
