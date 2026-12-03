@@ -986,6 +986,227 @@ class TestStokesMuellerTransport(unittest.TestCase):
                 self.assertAlmostEqual(float(rg.I.mean()), float(rc.I.mean()), delta=tol)
                 self.assertAlmostEqual(float(rg.Q.mean()), float(rc.Q.mean()), delta=tol)
 
+    def test_20_doppler_shift_parity_cpu_and_gpu(self):
+        """Bug 1 regression: Doppler shift sign matches scalar CHERAB on CPU (Zeeman + Gaussian) and Metal GPU."""
+        from raysect.core import rotate_basis
+        from raysect.core.math.function.float.function2d.interpolate import Discrete2DMesh
+        from raysect.optical.observer import SightLine, SpectralRadiancePipeline0D, observe_stokes
+        from raysect.primitive.mesh import Mesh
+        from cherab.core.math import AxisymmetricMapper
+        from cherab.core.model.lineshape import GaussianLine
+        from cherab.core.gpu import GPUEngine, is_metal_available
+
+        world = World()
+        adas = OpenADAS()
+        # Absorbing enclosure mesh
+        v = np.array([[-5,-5,-5],[5,-5,-5],[5,5,-5],[-5,5,-5],[-5,-5,5],[5,-5,5],[5,5,5],[-5,5,5]], dtype=float)
+        t = np.array([[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[0,4,7],[0,7,3],[1,2,6],[1,6,5]], dtype=np.int32)
+        Mesh(v, t, parent=world, material=AbsorbingSurface(), smoothing=False)
+
+        verts_rz = np.array([[0.5, 0.2], [2.5, 0.2], [2.5, 2.0], [0.5, 2.0]], dtype=float)
+        tris_rz = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        ne_2d = Discrete2DMesh(verts_rz, tris_rz, np.array([1e19, 1e19]), limit=False, default_value=0.0)
+        te_2d = Discrete2DMesh.instance(ne_2d, np.array([50.0, 50.0]))
+        n0_2d = Discrete2DMesh.instance(ne_2d, np.array([1e18, 1e18]))
+        t0_2d = Discrete2DMesh.instance(ne_2d, np.array([0.05, 0.05]))
+
+        # Plasma moving at +100 km/s along +Z (same direction as backward observation ray => red-shifted!)
+        d_alpha = Line(deuterium, 0, (3, 2))
+        wl0 = adas.wavelength(deuterium, 0, (3, 2))
+        expected_wl = wl0 * (1.0 + 1e5 / 299792458.0)
+
+        for ls_cls in (ZeemanTriplet, GaussianLine):
+            plasma = Plasma(parent=world)
+            plasma.atomic_data = adas
+            plasma.geometry = Cylinder(2.6, 2.2)
+            plasma.b_field = Vector3D(0.0, 0.0, 0.0)
+            plasma.electron_distribution = Maxwellian(AxisymmetricMapper(ne_2d), AxisymmetricMapper(te_2d), Vector3D(0,0,0), 1.0)
+            plasma.composition = [Species(deuterium, 0, Maxwellian(AxisymmetricMapper(n0_2d), AxisymmetricMapper(t0_2d), Vector3D(0.0, 0.0, 1e5), deuterium.atomic_weight))]
+            plasma.models = [ExcitationLine(d_alpha, lineshape=ls_cls)]
+
+            # SightLine at (1.5, 0, -0.5) looking along +Z (same as plasma velocity -> red-shift > wl0)
+            tf = translate(1.5, 0.0, -0.5)
+            sl = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=1, quiet=True)
+            sl.min_wavelength, sl.max_wavelength, sl.spectral_bins = wl0 - 0.5, wl0 + 0.5, 400
+            ray_sc = Ray(Point3D(1.5, 0.0, -0.5), Vector3D(0.0, 0.0, 1.0), sl.min_wavelength, sl.max_wavelength, 400)
+            s_sc = ray_sc.trace(world)
+
+            res_cpu = observe_stokes(sl, ref_axis=Vector3D(1, 0, 0), use_gpu=False)
+            wl_scalar = float(res_cpu.wavelengths[int(np.argmax(s_sc.samples))])
+            wl_stokes_cpu = float(res_cpu.wavelengths[int(np.argmax(res_cpu.I))])
+            self.assertAlmostEqual(wl_scalar, expected_wl, delta=0.005)
+            self.assertAlmostEqual(wl_stokes_cpu, wl_scalar, delta=1e-6)
+
+            if is_metal_available() and ls_cls is ZeemanTriplet:
+                sl_gpu = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=1, quiet=True, render_engine=GPUEngine(fallback=False, seed=42))
+                sl_gpu.min_wavelength, sl_gpu.max_wavelength, sl_gpu.spectral_bins = wl0 - 0.5, wl0 + 0.5, 400
+                res_gpu = observe_stokes(sl_gpu, ref_axis=Vector3D(1, 0, 0), use_gpu=True)
+                wl_stokes_gpu = float(res_gpu.wavelengths[int(np.argmax(res_gpu.I))])
+                self.assertAlmostEqual(wl_stokes_gpu, wl_scalar, delta=0.005)
+
+            plasma.parent = None
+
+    def test_21_gpu_wavelength_dependent_materials_and_emitters(self):
+        """Bug 2 regression: Metal GPU preserves wavelength dispersion of emitters, conductors, and thin films."""
+        from cherab.core.gpu import GPUEngine, is_metal_available
+        if not is_metal_available():
+            self.skipTest("Apple Metal GPU not available")
+
+        from raysect.core import rotate_basis
+        from raysect.optical import InterpolatedSF
+        from raysect.optical.material import ThinFilmConductor
+        from raysect.optical.observer import SightLine, observe_stokes
+        from raysect.primitive.mesh import Mesh
+
+        def _box_mesh(world, lo, hi, mat):
+            x0, y0, z0 = lo; x1, y1, z1 = hi
+            v = np.array([
+                [x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],
+                [x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],
+            ], dtype=float)
+            t = np.array([
+                [0,2,1],[0,3,2],[4,5,6],[4,6,7],
+                [0,1,5],[0,5,4],[2,3,7],[2,7,6],
+                [0,4,7],[0,7,3],[1,2,6],[1,6,5],
+            ], dtype=np.int32)
+            return Mesh(v, t, parent=world, material=mat, smoothing=False)
+
+        wl_knots = np.array([400.0, 700.0])
+        em_sf = InterpolatedSF(wl_knots, np.array([1.0, 5.0]))
+        n_sf = InterpolatedSF(wl_knots, np.array([2.0, 4.0]))
+        k_sf = InterpolatedSF(wl_knots, np.array([1.5, 3.5]))
+
+        world = World()
+        _box_mesh(world, (-10, -10, -10), (10, 10, 10), UniformSurfaceEmitter(em_sf))
+        _box_mesh(world, (-3.1, -3.2, -0.5), (2.9, 2.8, 0.0), ThinFilmConductor(n_sf, k_sf, ConstantSF(2.2), thickness_nm=80.0))
+
+        d60 = Vector3D(math.sin(math.radians(60.0)), 0.0, -math.cos(math.radians(60.0))).normalise()
+        tf = translate(-math.tan(math.radians(60.0)), 0.0, 1.0) * rotate_basis(d60, Vector3D(0.0, 1.0, 0.0))
+
+        sl_cpu = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=2, quiet=True)
+        sl_gpu = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=2, quiet=True, render_engine=GPUEngine(fallback=False, seed=42))
+        for o in (sl_cpu, sl_gpu):
+            o.min_wavelength, o.max_wavelength, o.spectral_bins = 400.0, 700.0, 32
+
+        rc = observe_stokes(sl_cpu, ref_axis=Vector3D(0, 1, 0), use_gpu=False)
+        rg = observe_stokes(sl_gpu, ref_axis=Vector3D(0, 1, 0), use_gpu=True)
+        # Spectrum must vary strongly across 400-700 nm and match CPU bin-by-bin
+        self.assertGreater(float(rg.I.max() - rg.I.min()), 0.4)
+        np.testing.assert_allclose(rg.I, rc.I, rtol=1.5e-2, atol=1e-2)
+        np.testing.assert_allclose(rg.Q, rc.Q, rtol=1.5e-2, atol=1e-2)
+
+    def test_22_transfer_operator_through_dielectric_slab(self):
+        """Bug 3 regression: compute_mueller_transfer_operator transmits through Dielectric slabs."""
+        from raysect.optical.material import Dielectric
+        from cherab.tools.polarimetry import compute_mueller_transfer_operator
+
+        world = World()
+        Box(Point3D(-5, -5, -5), Point3D(5, 5, 5), parent=world, material=AbsorbingSurface())
+        # Index-matched transparent dielectric slab at z in [0.2, 0.4]
+        Box(Point3D(-2, -2, 0.2), Point3D(2, 2, 0.4), parent=world, material=Dielectric(ConstantSF(1.0), ConstantSF(1.0)))
+
+        # Voxel behind the dielectric slab at z in [1.0, 2.0] (length 1.0 m)
+        def voxel_loc(pt):
+            return 0 if (1.0 <= pt.z <= 2.0) else -1
+
+        ray = Ray(Point3D(0.0, 0.0, 0.0), Vector3D(0.0, 0.0, 1.0), 655.0, 657.0, 2, max_depth=4)
+        G = compute_mueller_transfer_operator(
+            world, [ray], voxel_loc, n_voxels=1,
+            b_field_fn=lambda p: Vector3D(0.0, 1.0, 0.0),
+            ref_axes=[Vector3D(0.0, 1.0, 0.0)],
+            step=0.01, samples_per_ray=1, max_depth=4,
+        )
+        # Perpendicular viewing of B (theta_B=90 deg): I weights for (pi, sigma-, sigma+) = (0.5, 0.25, 0.25)
+        np.testing.assert_allclose(G[0, 0, :, 0, 0], [0.5, 0.25, 0.25], atol=1e-2)
+
+    def test_23_fibre_optic_cosine_weighting_cpu_and_gpu(self):
+        """Bug 4 regression: FibreOptic Stokes applies cos(theta) projected-area weighting (0.75 at 60 deg)."""
+        from raysect.optical.observer import FibreOptic, observe_stokes
+        from raysect.primitive.mesh import Mesh
+        from cherab.core.gpu import GPUEngine, is_metal_available
+
+        world = World()
+        v = np.array([[-5,-5,-5],[5,-5,-5],[5,5,-5],[-5,5,-5],[-5,-5,5],[5,-5,5],[5,5,5],[-5,5,5]], dtype=float)
+        t = np.array([[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[0,4,7],[0,7,3],[1,2,6],[1,6,5]], dtype=np.int32)
+        Mesh(v, t, parent=world, material=UniformSurfaceEmitter(ConstantSF(1.0)), smoothing=False)
+
+        fo_cpu = FibreOptic(pipelines=[], parent=world, radius=0.001, acceptance_angle=60.0, pixel_samples=2000, quiet=True)
+        fo_cpu.min_wavelength, fo_cpu.max_wavelength, fo_cpu.spectral_bins = 655.0, 657.0, 2
+        res_cpu = observe_stokes(fo_cpu, use_gpu=False)
+        # E[cos(theta)] over uniform cone [0, 60 deg] = (1 + cos(60 deg)) / 2 = 0.75
+        self.assertAlmostEqual(float(res_cpu.I.mean()), 0.75, delta=0.02)
+
+        if is_metal_available():
+            fo_gpu = FibreOptic(pipelines=[], parent=world, radius=0.001, acceptance_angle=60.0, pixel_samples=4096, quiet=True, render_engine=GPUEngine(fallback=False, seed=42))
+            fo_gpu.min_wavelength, fo_gpu.max_wavelength, fo_gpu.spectral_bins = 655.0, 657.0, 2
+            res_gpu = observe_stokes(fo_gpu, use_gpu=True)
+            self.assertAlmostEqual(float(res_gpu.I.mean()), 0.75, delta=0.02)
+
+    def test_24_measured_mueller_cloude_realizability_rejects_unphysical(self):
+        """Bug 5 regression: MeasuredMuellerBRDF rejects matrices that pass 6 cardinal states but violate Poincare sphere."""
+        from raysect.optical.material import MeasuredMuellerBRDF
+
+        # Maps all 6 cardinal states to physical outputs (I=1, |Q|<=1), yet maps
+        # (1, 1/sqrt(3), 1/sqrt(3), 1/sqrt(3)) -> (1, sqrt(3), 0, 0), violating I^2 >= Q^2+U^2+V^2!
+        M_bad = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ], dtype=np.float64)
+        table = np.broadcast_to(M_bad, (1, 2, 2, 4, 4)).copy()
+        with self.assertRaises(ValueError):
+            MeasuredMuellerBRDF(
+                wavelengths=np.array([656.0]),
+                theta_i=np.array([0.0, 1.5]),
+                theta_o=np.array([0.0, 1.5]),
+                mueller_table=table,
+                validate=True,
+            )
+
+    def test_25_gpu_depth_termination_preserves_surface_emission(self):
+        """Bug 6 regression: Metal GPU evaluates UniformSurfaceEmitter reached at exactly depth == max_depth."""
+        from cherab.core.gpu import GPUEngine, is_metal_available
+        if not is_metal_available():
+            self.skipTest("Apple Metal GPU not available")
+
+        from raysect.core import rotate_basis
+        from raysect.optical.observer import SightLine, observe_stokes
+        from raysect.primitive.mesh import Mesh
+
+        def _box_mesh(world, lo, hi, mat):
+            x0, y0, z0 = lo; x1, y1, z1 = hi
+            v = np.array([
+                [x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],
+                [x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],
+            ], dtype=float)
+            t = np.array([
+                [0,2,1],[0,3,2],[4,5,6],[4,6,7],
+                [0,1,5],[0,5,4],[2,3,7],[2,7,6],
+                [0,4,7],[0,7,3],[1,2,6],[1,6,5],
+            ], dtype=np.int32)
+            return Mesh(v, t, parent=world, material=mat, smoothing=False)
+
+        world = World()
+        _box_mesh(world, (-10, -10, -10), (10, 10, 10), UniformSurfaceEmitter(ConstantSF(1.0)))
+        _box_mesh(world, (-3.1, -3.2, -0.5), (2.9, 2.8, 0.0), Conductor(ConstantSF(3.64), ConstantSF(2.92)))
+
+        d60 = Vector3D(math.sin(math.radians(60.0)), 0.0, -math.cos(math.radians(60.0))).normalise()
+        tf = translate(-math.tan(math.radians(60.0)), 0.0, 1.0) * rotate_basis(d60, Vector3D(0.0, 1.0, 0.0))
+
+        # max_depth=1 allows exactly 1 reflection off tungsten mirror -> emitter hit at depth == 1
+        sl_cpu = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=2, quiet=True)
+        sl_gpu = SightLine(pipelines=[], parent=world, transform=tf, pixel_samples=2, quiet=True, render_engine=GPUEngine(fallback=False, seed=42))
+        for o in (sl_cpu, sl_gpu):
+            o.min_wavelength, o.max_wavelength, o.spectral_bins = 632.0, 634.0, 4
+            o.ray_max_depth = 1
+
+        rc = observe_stokes(sl_cpu, ref_axis=Vector3D(0, 1, 0), max_depth=1, use_gpu=False)
+        rg = observe_stokes(sl_gpu, ref_axis=Vector3D(0, 1, 0), max_depth=1, use_gpu=True)
+        self.assertGreater(float(rg.I.mean()), 0.45)
+        self.assertAlmostEqual(float(rg.I.mean()), float(rc.I.mean()), delta=1e-3)
+        self.assertAlmostEqual(float(rg.Q.mean()), float(rc.Q.mean()), delta=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

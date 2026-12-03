@@ -289,6 +289,114 @@ CUDA_HD CUDA_FORCEINLINE void stokes_load_mueller_cell(const float2 *tbl, uint32
     }
 }
 
+constexpr uint32_t MAX_STOKES_BOUNCES = 16u;
+
+struct StokesBounce {
+    uint32_t mat_id;
+    uint32_t flags;     // bit0=exiting, bit1=is_refl/spec, bit2=is_depol_diff, bit3=prebaked_M
+    float    cos_i;
+    float    weight;
+    float    R_out[16];
+};
+
+CUDA_HD CUDA_FORCEINLINE float2 stokes_sample_nk_knot(
+    const float2 *nk_table, uint32_t base_off, float wl, const StokesParams &params
+) {
+    float span = fmax_f(1e-9f, params.max_wavelength - params.min_wavelength);
+    float u = clamp_f((wl - params.min_wavelength) / span, 0.0f, 1.0f) * float(CONT_KNOTS - 1u);
+    uint32_t k0 = umin_u(CONT_KNOTS - 2u, (uint32_t)floorf(u));
+    float f = u - float(k0);
+    float2 a = nk_table[base_off + k0];
+    float2 b = nk_table[base_off + k0 + 1u];
+    return make_f2(mix_f(a.x, b.x, f), mix_f(a.y, b.y, f));
+}
+
+CUDA_HD inline void eval_path_mueller_at_wl_cuda(
+    float wl,
+    const float M_det[16],
+    const StokesBounce *bounces,
+    uint32_t n_bounces,
+    const StokesParams &params,
+    const MaterialInfo *materials,
+    const float2 *nk_table,
+    float M_out[16]
+) {
+    for (int i = 0; i < 16; ++i) M_out[i] = M_det[i];
+    for (uint32_t bi = 0u; bi < n_bounces; ++bi) {
+        const StokesBounce &b = bounces[bi];
+        if ((b.flags & 8u) != 0u) {
+            stokes_mueller_mul(M_out, b.R_out, M_out);
+            continue;
+        }
+        const MaterialInfo &mat = materials[b.mat_id];
+        if (mat.type == MAT_CONDUCTOR || mat.type == MAT_ROUGH_CONDUCTOR) {
+            float2 nk = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params);
+            float M_F[16], M_step[16];
+            stokes_fresnel_conductor_mueller(b.cos_i, nk.x, nk.y, M_F);
+            stokes_mueller_mul(b.R_out, M_F, M_step);
+            for (int i = 0; i < 16; ++i) M_step[i] *= b.weight;
+            stokes_mueller_mul(M_out, M_step, M_out);
+        } else if (mat.type == MAT_LAMBERT) {
+            float alb = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params).x;
+            float M_dep[16];
+            for (int i = 0; i < 16; ++i) M_dep[i] = 0.0f;
+            M_dep[0] = alb * b.weight;
+            stokes_mueller_mul(M_out, M_dep, M_out);
+        } else if (mat.type == MAT_DIELECTRIC) {
+            float2 ni_ne = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params);
+            bool ex = (b.flags & 1u) != 0u;
+            float eta_i = ex ? ni_ne.x : ni_ne.y;
+            float eta_t = ex ? ni_ne.y : ni_ne.x;
+            float M_r[16], M_t[16], r_u = 0.0f;
+            stokes_fresnel_dielectric_mueller(b.cos_i, eta_i, eta_t, M_r, M_t, r_u);
+            float M_step[16];
+            if ((b.flags & 2u) != 0u) {
+                stokes_mueller_mul(b.R_out, M_r, M_step);
+            } else {
+                stokes_mueller_mul(b.R_out, M_t, M_step);
+            }
+            for (int i = 0; i < 16; ++i) M_step[i] *= b.weight;
+            stokes_mueller_mul(M_out, M_step, M_out);
+        } else if (mat.type == MAT_POLARISED_MIXTURE) {
+            if ((b.flags & 4u) != 0u) {
+                float M_dep[16];
+                for (int i = 0; i < 16; ++i) M_dep[i] = 0.0f;
+                M_dep[0] = b.weight;
+                stokes_mueller_mul(M_out, M_dep, M_out);
+            } else {
+                float2 nk = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params);
+                float depol = clamp_f(nk_table[mat.nk_offset + CONT_KNOTS + 1u].x, 0.0f, 1.0f);
+                float M_F[16], M_step[16];
+                stokes_fresnel_conductor_mueller(b.cos_i, nk.x, nk.y, M_F);
+                float keep = 1.0f - depol;
+                for (int i = 4; i < 16; ++i) M_F[i] *= keep;
+                stokes_mueller_mul(b.R_out, M_F, M_step);
+                for (int i = 0; i < 16; ++i) M_step[i] *= b.weight;
+                stokes_mueller_mul(M_out, M_step, M_out);
+            }
+        } else if (mat.type == MAT_THIN_FILM_CONDUCTOR) {
+            float2 nk_sub = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params);
+            float2 nk_flm = stokes_sample_nk_knot(nk_table, mat.nk_offset + CONT_KNOTS, wl, params);
+            float d_nm = nk_table[mat.nk_offset + 2u * CONT_KNOTS].x;
+            float M_F[16], M_step[16];
+            stokes_fresnel_thin_film_mueller(b.cos_i, wl, nk_flm.x, nk_flm.y, d_nm, nk_sub.x, nk_sub.y, M_F);
+            stokes_mueller_mul(b.R_out, M_F, M_step);
+            for (int i = 0; i < 16; ++i) M_step[i] *= b.weight;
+            stokes_mueller_mul(M_out, M_step, M_out);
+        } else if (mat.type == MAT_ANISOTROPIC_ROUGH_CONDUCTOR) {
+            float2 nk = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params);
+            float depol = clamp_f(nk_table[mat.nk_offset + CONT_KNOTS].y, 0.0f, 1.0f);
+            float M_F[16], M_step[16];
+            stokes_fresnel_conductor_mueller(b.cos_i, nk.x, nk.y, M_F);
+            float keep = 1.0f - depol;
+            for (int i = 4; i < 16; ++i) M_F[i] *= keep;
+            stokes_mueller_mul(b.R_out, M_F, M_step);
+            for (int i = 0; i < 16; ++i) M_step[i] *= b.weight;
+            stokes_mueller_mul(M_out, M_step, M_out);
+        }
+    }
+}
+
 CUDA_HD inline void stokes_splat_gaussian(
     float4 S_det,
     float wl_center,
@@ -369,8 +477,13 @@ CUDA_HD inline int stokes_find_plasma_tri(
 
 CUDA_HD inline void integrate_plasma_stokes_segment_cuda(
     float3 orig_w, float3 dir_w, float t_hit,
-    float3 e1_w, const float M_path[16],
+    float3 e1_w,
+    const float M_det[16],
+    const StokesBounce *bounces,
+    uint32_t n_bounces,
     const StokesParams &params,
+    const MaterialInfo *materials,
+    const float2       *nk_table,
     const uint32_t *grid_offsets,
     const uint32_t *grid_tris,
     const float2   *verts_2d,
@@ -485,17 +598,21 @@ CUDA_HD inline void integrate_plasma_stokes_segment_cuda(
                 float3 vel = (lv.w > 0.5f)
                     ? make_f3(lv.x * cphi - lv.y * sphi, lv.x * sphi + lv.y * cphi, lv.z)
                     : f4_xyz(lv);
-                float dopp = 1.0f + dot3(vel, k_fwd_p) * INV_SPEED_LIGHT;
+                // Forward photon direction k_fwd_p = -obs_dir => blue-shift when vel . k_fwd_p > 0
+                float dopp = 1.0f - dot3(vel, k_fwd_p) * INV_SPEED_LIGHT;
                 LineMeta lm = lines_meta[l];
                 float wl_c = lm.wavelength * dopp;
+                float M_wl[16];
 
                 if (lm.lineshape_type == LINESHAPE_GAUSSIAN || b_magn <= 1e-12f) {
-                    float4 S_det = stokes_mueller_apply(M_path, make_f4(rad, 0.0f, 0.0f, 0.0f));
+                    eval_path_mueller_at_wl_cuda(wl_c, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
+                    float4 S_det = stokes_mueller_apply(M_wl, make_f4(rad, 0.0f, 0.0f, 0.0f));
                     stokes_splat_gaussian(S_det, wl_c, sigma, params, out_row);
                 } else {
                     if (lm.zeeman_pol != ZEEMAN_SIGMA) {
+                        eval_path_mueller_at_wl_cuda(wl_c, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
                         float I_pi = 0.5f * sin_sqr * rad;
-                        float4 S_pi = stokes_mueller_apply(M_path, make_f4(I_pi, c2 * I_pi, s2 * I_pi, 0.0f));
+                        float4 S_pi = stokes_mueller_apply(M_wl, make_f4(I_pi, c2 * I_pi, s2 * I_pi, 0.0f));
                         stokes_splat_gaussian(S_pi, wl_c, sigma, params, out_row);
                     }
                     if (lm.zeeman_pol != ZEEMAN_PI) {
@@ -506,8 +623,10 @@ CUDA_HD inline void integrate_plasma_stokes_segment_cuda(
                         float wl_m = (lm.wavelength + lm.wavelength * eps_z / fmax_f(1e-6f, 1.0f - eps_z)) * dopp;
                         float wl_p = (lm.wavelength - lm.wavelength * eps_z / (1.0f + eps_z)) * dopp;
 
-                        float4 S_m = stokes_mueller_apply(M_path, make_f4(I_s, c2 * Q_s, s2 * Q_s, -V_s));
-                        float4 S_p = stokes_mueller_apply(M_path, make_f4(I_s, c2 * Q_s, s2 * Q_s,  V_s));
+                        eval_path_mueller_at_wl_cuda(wl_m, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
+                        float4 S_m = stokes_mueller_apply(M_wl, make_f4(I_s, c2 * Q_s, s2 * Q_s, -V_s));
+                        eval_path_mueller_at_wl_cuda(wl_p, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
+                        float4 S_p = stokes_mueller_apply(M_wl, make_f4(I_s, c2 * Q_s, s2 * Q_s,  V_s));
                         stokes_splat_gaussian(S_m, wl_m, sigma, params, out_row);
                         stokes_splat_gaussian(S_p, wl_p, sigma, params, out_row);
                     }
@@ -518,6 +637,7 @@ CUDA_HD inline void integrate_plasma_stokes_segment_cuda(
         if ((flg & TRI_FLAG_HAS_CONT) != 0u && params.has_continuum != 0u) {
             uint32_t bins = params.bins;
             float inv_span = float(CONT_KNOTS - 1u) / fmax_f(1e-9f, params.max_wavelength - params.min_wavelength);
+            float M_wl[16];
             for (uint32_t b = 0u; b < bins; ++b) {
                 float wl = params.min_wavelength + (float(b) + 0.5f) * params.delta_wavelength;
                 float u = clamp_f((wl - params.min_wavelength) * inv_span, 0.0f, float(CONT_KNOTS - 1u));
@@ -525,10 +645,11 @@ CUDA_HD inline void integrate_plasma_stokes_segment_cuda(
                 float f = u - float(k0);
                 float cval = mix_f(tri_cont[(uint32_t)tid * CONT_KNOTS + k0], tri_cont[(uint32_t)tid * CONT_KNOTS + k0 + 1u], f) * ds;
                 if (cval > 0.0f) {
-                    out_row[0 * bins + b] += M_path[0]  * cval;
-                    out_row[1 * bins + b] += M_path[4]  * cval;
-                    out_row[2 * bins + b] += M_path[8]  * cval;
-                    out_row[3 * bins + b] += M_path[12] * cval;
+                    eval_path_mueller_at_wl_cuda(wl, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
+                    out_row[0 * bins + b] += M_wl[0]  * cval;
+                    out_row[1 * bins + b] += M_wl[4]  * cval;
+                    out_row[2 * bins + b] += M_wl[8]  * cval;
+                    out_row[3 * bins + b] += M_wl[12] * cval;
                 }
             }
         }
@@ -559,35 +680,59 @@ CUDA_HD inline void trace_stokes_path_cuda(
     const uint8_t      *tri_flags,
     float              *out_row
 ) {
-    float M_path[16] = {
+    float M_det[16] = {
         params.det_m0.x, params.det_m0.y, params.det_m0.z, params.det_m0.w,
         params.det_m1.x, params.det_m1.y, params.det_m1.z, params.det_m1.w,
         params.det_m2.x, params.det_m2.y, params.det_m2.z, params.det_m2.w,
         params.det_m3.x, params.det_m3.y, params.det_m3.z, params.det_m3.w
     };
+    StokesBounce bounces[MAX_STOKES_BOUNCES];
+    uint32_t n_bounces = 0u;
 
     float3 k_fwd0 = normalize3(-ray_dir);
     float3 ref0 = f4_xyz(params.det_ref_axis);
     float3 proj0 = ref0 - dot3(ref0, k_fwd0) * k_fwd0;
     float3 cur_e1 = (dot3(proj0, proj0) > 1e-12f) ? normalize3(proj0) : stokes_default_ref_axis(k_fwd0);
 
-    for (uint32_t depth = 0u; depth <= params.max_depth; ++depth) {
+    uint32_t max_d = umin_u(params.max_depth, MAX_STOKES_BOUNCES);
+    for (uint32_t depth = 0u; depth <= max_d; ++depth) {
         float3 k_fwd = normalize3(-ray_dir);
         RayHit hit = intersect_tlas(accel, ray_origin, ray_dir, 1e-5f, 1e9f);
         float t_hit = hit.hit ? hit.distance : 1e4f;
 
         integrate_plasma_stokes_segment_cuda(
-            ray_origin, ray_dir, t_hit, cur_e1, M_path, params,
+            ray_origin, ray_dir, t_hit, cur_e1, M_det, bounces, n_bounces, params,
+            materials, nk_table,
             grid_offsets, grid_tris, verts_2d, tris_2d,
             lines_meta, line_rad_sig, line_vel, tri_bfield, tri_cont, tri_flags,
             out_row
         );
 
-        if (!hit.hit || depth == params.max_depth) break;
+        if (!hit.hit) break;
 
         const InstanceInfo &inst = instances[hit.instance_id];
         const MaterialInfo &mat  = materials[inst.material_id];
         if (mat.type == MAT_ABSORBING) break;
+
+        // Evaluate surface emission BEFORE enforcing bounce depth limit (matches CPU stokes_trace.py)
+        if (mat.type == MAT_UNIFORM_EMITTER) {
+            uint32_t bins = params.bins;
+            float M_wl[16];
+            for (uint32_t b = 0u; b < bins; ++b) {
+                float wl = params.min_wavelength + (float(b) + 0.5f) * params.delta_wavelength;
+                float em = stokes_sample_nk_knot(nk_table, mat.nk_offset, wl, params).x;
+                if (em != 0.0f) {
+                    eval_path_mueller_at_wl_cuda(wl, M_det, bounces, n_bounces, params, materials, nk_table, M_wl);
+                    out_row[0 * bins + b] += M_wl[0]  * em;
+                    out_row[1 * bins + b] += M_wl[4]  * em;
+                    out_row[2 * bins + b] += M_wl[8]  * em;
+                    out_row[3 * bins + b] += M_wl[12] * em;
+                }
+            }
+            break;
+        }
+
+        if (depth >= max_d || n_bounces >= MAX_STOKES_BOUNCES) break;
 
         const MeshInfo &mi = meshes[inst.mesh_id];
         uint3 tri_raw = tris_3d[mi.tri_offset + hit.primitive_id];
@@ -606,27 +751,14 @@ CUDA_HD inline void trace_stokes_path_cuda(
         float3 hit_p = ray_origin + hit.distance * ray_dir + 1e-4f * g_world;
         float3 trans_p = ray_origin + hit.distance * ray_dir - 1e-4f * g_world;
 
-        if (mat.type == MAT_UNIFORM_EMITTER) {
-            float em = nk_table[mat.nk_offset + CONT_KNOTS / 2u].x;
-            uint32_t bins = params.bins;
-            for (uint32_t b = 0u; b < bins; ++b) {
-                out_row[0 * bins + b] += M_path[0]  * em;
-                out_row[1 * bins + b] += M_path[4]  * em;
-                out_row[2 * bins + b] += M_path[8]  * em;
-                out_row[3 * bins + b] += M_path[12] * em;
-            }
-            break;
-        } else if (mat.type == MAT_CONDUCTOR) {
+        if (mat.type == MAT_CONDUCTOR) {
             float cos_i = clamp_f(dot3(n_face, k_fwd), 0.0f, 1.0f);
             float3 d_next = normalize3(2.0f * cos_i * n_face - k_fwd);
-            float3 k_in = -d_next;
-            float3 s_vec = stokes_compute_s_axis(k_in, n_face);
-            float R_out[16], M_F[16], M_step[16];
-            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-            float2 nk = nk_table[mat.nk_offset + CONT_KNOTS / 2u];
-            stokes_fresnel_conductor_mueller(cos_i, nk.x, nk.y, M_F);
-            stokes_mueller_mul(R_out, M_F, M_step);
-            stokes_mueller_mul(M_path, M_step, M_path);
+            float3 s_vec = stokes_compute_s_axis(-d_next, n_face);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 0u; b.cos_i = cos_i; b.weight = 1.0f;
+            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+            bounces[n_bounces++] = b;
             cur_e1 = s_vec;
             ray_origin = hit_p;
             ray_dir = d_next;
@@ -653,15 +785,11 @@ CUDA_HD inline void trace_stokes_path_cuda(
             float g1i = (2.0f * cos_i) / (cos_i + sqrtf(r2 + (1.0f - r2) * cos_i * cos_i));
             float weight = (g1o * g1i * cos_oh) / (cos_o * cos_nh);
 
-            float3 k_in = -d_next;
-            float3 s_vec = stokes_compute_s_axis(k_in, h);
-            float R_out[16], M_F[16], M_step[16];
-            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-            float2 nk = nk_table[mat.nk_offset + CONT_KNOTS / 2u];
-            stokes_fresnel_conductor_mueller(cos_oh, nk.x, nk.y, M_F);
-            stokes_mueller_mul(R_out, M_F, M_step);
-            for (int i = 0; i < 16; ++i) M_step[i] *= weight;
-            stokes_mueller_mul(M_path, M_step, M_path);
+            float3 s_vec = stokes_compute_s_axis(-d_next, h);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 0u; b.cos_i = cos_oh; b.weight = weight;
+            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+            bounces[n_bounces++] = b;
             cur_e1 = s_vec;
             ray_origin = hit_p;
             ray_dir = d_next;
@@ -673,11 +801,9 @@ CUDA_HD inline void trace_stokes_path_cuda(
             float3 t1 = stokes_default_ref_axis(n_face);
             float3 t2 = cross3(n_face, t1);
             float3 d_next = normalize3(t1 * (r_d * cosf(phi)) + t2 * (r_d * sinf(phi)) + n_face * sqrtf(fmax_f(0.0f, 1.0f - u1)));
-            float alb = nk_table[mat.nk_offset + CONT_KNOTS / 2u].x;
-            float M_depol[16];
-            for (int i = 0; i < 16; ++i) M_depol[i] = 0.0f;
-            M_depol[0] = alb;
-            stokes_mueller_mul(M_path, M_depol, M_path);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 0u; b.cos_i = 1.0f; b.weight = 1.0f;
+            bounces[n_bounces++] = b;
             cur_e1 = stokes_default_ref_axis(-d_next);
             ray_origin = hit_p;
             ray_dir = d_next;
@@ -692,12 +818,13 @@ CUDA_HD inline void trace_stokes_path_cuda(
             if (stokes_rand_uniform(rng) < p_refl) {
                 float3 d_next = normalize3(2.0f * cos_i * n_face - k_fwd);
                 float3 s_vec = stokes_compute_s_axis(-d_next, n_face);
-                float R_out[16], M_step[16];
-                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-                stokes_mueller_mul(R_out, M_refl, M_step);
-                float inv_p = 1.0f / fmax_f(p_refl, 1e-6f);
-                for (int i = 0; i < 16; ++i) M_step[i] *= inv_p;
-                stokes_mueller_mul(M_path, M_step, M_path);
+                StokesBounce b;
+                b.mat_id = inst.material_id;
+                b.flags = (exiting_geom ? 1u : 0u) | 2u;
+                b.cos_i = cos_i;
+                b.weight = 1.0f / fmax_f(p_refl, 1e-6f);
+                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+                bounces[n_bounces++] = b;
                 cur_e1 = s_vec;
                 ray_origin = hit_p;
                 ray_dir = d_next;
@@ -708,20 +835,19 @@ CUDA_HD inline void trace_stokes_path_cuda(
                 float cos_t = sqrtf(1.0f - sin_t2);
                 float3 d_next = normalize3((-k_fwd) * eta + n_face * (eta * cos_i - cos_t));
                 float3 s_vec = stokes_compute_s_axis(-d_next, n_face);
-                float R_out[16], M_step[16];
-                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-                stokes_mueller_mul(R_out, M_trans, M_step);
-                float inv_p = 1.0f / fmax_f(1.0f - p_refl, 1e-6f);
-                for (int i = 0; i < 16; ++i) M_step[i] *= inv_p;
-                stokes_mueller_mul(M_path, M_step, M_path);
+                StokesBounce b;
+                b.mat_id = inst.material_id;
+                b.flags = (exiting_geom ? 1u : 0u);
+                b.cos_i = cos_i;
+                b.weight = 1.0f / fmax_f(1.0f - p_refl, 1e-6f);
+                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+                bounces[n_bounces++] = b;
                 cur_e1 = s_vec;
                 ray_origin = trans_p;
                 ray_dir = d_next;
             }
         } else if (mat.type == MAT_POLARISED_MIXTURE) {
-            float2 nk = nk_table[mat.nk_offset + CONT_KNOTS / 2u];
             float2 fd = nk_table[mat.nk_offset + CONT_KNOTS];
-            float depol = nk_table[mat.nk_offset + CONT_KNOTS + 1u].x;
             float ws = clamp_f(fd.x, 0.0f, 1.0f);
             float wd = fmax_f(0.0f, fd.y);
             float w_tot = ws + wd;
@@ -758,15 +884,10 @@ CUDA_HD inline void trace_stokes_path_cuda(
                     weight = (g1o * g1i * cos_oh) / (cos_o * cos_nh);
                 }
                 float3 s_vec = stokes_compute_s_axis(-d_next, h);
-                float R_out[16], M_F[16], M_step[16];
-                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-                stokes_fresnel_conductor_mueller(cos_oh, nk.x, nk.y, M_F);
-                float keep = 1.0f - clamp_f(depol, 0.0f, 1.0f);
-                for (int i = 1; i < 16; ++i) M_F[i] *= keep;
-                stokes_mueller_mul(R_out, M_F, M_step);
-                float scale = w_tot * weight;
-                for (int i = 0; i < 16; ++i) M_step[i] *= scale;
-                stokes_mueller_mul(M_path, M_step, M_path);
+                StokesBounce b;
+                b.mat_id = inst.material_id; b.flags = 2u; b.cos_i = cos_oh; b.weight = w_tot * weight;
+                stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+                bounces[n_bounces++] = b;
                 cur_e1 = s_vec;
                 ray_origin = hit_p;
                 ray_dir = d_next;
@@ -776,19 +897,14 @@ CUDA_HD inline void trace_stokes_path_cuda(
                 float3 t1 = stokes_default_ref_axis(n_face);
                 float3 t2 = cross3(n_face, t1);
                 float3 d_next = normalize3(t1 * (r_d * cosf(phi)) + t2 * (r_d * sinf(phi)) + n_face * sqrtf(fmax_f(0.0f, 1.0f - u1)));
-                float M_depol[16];
-                for (int i = 0; i < 16; ++i) M_depol[i] = 0.0f;
-                M_depol[0] = w_tot;
-                stokes_mueller_mul(M_path, M_depol, M_path);
+                StokesBounce b;
+                b.mat_id = inst.material_id; b.flags = 4u; b.cos_i = 1.0f; b.weight = w_tot;
+                bounces[n_bounces++] = b;
                 cur_e1 = stokes_default_ref_axis(-d_next);
                 ray_origin = hit_p;
                 ray_dir = d_next;
             }
         } else if (mat.type == MAT_THIN_FILM_CONDUCTOR) {
-            float2 nk_sub = nk_table[mat.nk_offset + CONT_KNOTS / 2u];
-            float2 nk_flm = nk_table[mat.nk_offset + CONT_KNOTS + CONT_KNOTS / 2u];
-            float d_nm = nk_table[mat.nk_offset + 2u * CONT_KNOTS].x;
-            float wl_mid = 0.5f * (params.min_wavelength + params.max_wavelength);
             float rough = mat.roughness;
             float cos_o = dot3(n_face, k_fwd);
             if (cos_o <= 1e-6f) break;
@@ -819,23 +935,19 @@ CUDA_HD inline void trace_stokes_path_cuda(
                 weight = (g1o * g1i * cos_oh) / (cos_o * cos_nh);
             }
             float3 s_vec = stokes_compute_s_axis(-d_next, h);
-            float R_out[16], M_F[16], M_step[16];
-            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-            stokes_fresnel_thin_film_mueller(cos_oh, wl_mid, nk_flm.x, nk_flm.y, d_nm, nk_sub.x, nk_sub.y, M_F);
-            stokes_mueller_mul(R_out, M_F, M_step);
-            for (int i = 0; i < 16; ++i) M_step[i] *= weight;
-            stokes_mueller_mul(M_path, M_step, M_path);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 0u; b.cos_i = cos_oh; b.weight = weight;
+            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+            bounces[n_bounces++] = b;
             cur_e1 = s_vec;
             ray_origin = hit_p;
             ray_dir = d_next;
         } else if (mat.type == MAT_ANISOTROPIC_ROUGH_CONDUCTOR) {
             float ax = fmax_f(1e-5f, mat.roughness);
-            float2 nk = nk_table[mat.nk_offset + CONT_KNOTS / 2u];
             float2 ay_dep = nk_table[mat.nk_offset + CONT_KNOTS];
             float2 txy = nk_table[mat.nk_offset + CONT_KNOTS + 1u];
             float2 tzh = nk_table[mat.nk_offset + CONT_KNOTS + 2u];
             float ay = fmax_f(1e-5f, ay_dep.x);
-            float depol = clamp_f(ay_dep.y, 0.0f, 1.0f);
 
             float3 t1;
             if (tzh.y > 0.5f) {
@@ -874,14 +986,10 @@ CUDA_HD inline void trace_stokes_path_cuda(
             float weight = (G * cos_oh) / (wo_z * fmax_f(hz, 1e-6f));
 
             float3 s_vec = stokes_compute_s_axis(-d_next, h);
-            float R_out[16], M_F[16], M_step[16];
-            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, R_out);
-            stokes_fresnel_conductor_mueller(cos_oh, nk.x, nk.y, M_F);
-            float keep = 1.0f - depol;
-            for (int i = 4; i < 16; ++i) M_F[i] *= keep;
-            stokes_mueller_mul(R_out, M_F, M_step);
-            for (int i = 0; i < 16; ++i) M_step[i] *= weight;
-            stokes_mueller_mul(M_path, M_step, M_path);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 0u; b.cos_i = cos_oh; b.weight = weight;
+            stokes_rotation_mueller_from_axes(k_fwd, s_vec, cur_e1, b.R_out);
+            bounces[n_bounces++] = b;
             cur_e1 = s_vec;
             ray_origin = hit_p;
             ray_dir = d_next;
@@ -982,12 +1090,14 @@ CUDA_HD inline void trace_stokes_path_cuda(
 
             float3 s_in = stokes_compute_s_axis(-d_next, n_face);
             float3 s_out = stokes_compute_s_axis(k_fwd, n_face);
-            float R_out[16], M_step[16];
+            float R_out[16];
             stokes_rotation_mueller_from_axes(k_fwd, s_out, cur_e1, R_out);
-            stokes_mueller_mul(R_out, M_brdf, M_step);
+            StokesBounce b;
+            b.mat_id = inst.material_id; b.flags = 8u; b.cos_i = 1.0f; b.weight = 1.0f;
+            stokes_mueller_mul(R_out, M_brdf, b.R_out);
             float scale = cos_i / pdf;
-            for (int k = 0; k < 16; ++k) M_step[k] *= scale;
-            stokes_mueller_mul(M_path, M_step, M_path);
+            for (int k = 0; k < 16; ++k) b.R_out[k] *= scale;
+            bounces[n_bounces++] = b;
             cur_e1 = s_in;
             ray_origin = hit_p;
             ray_dir = d_next;
@@ -1027,6 +1137,7 @@ __global__ void render_observer0d_stokes_kernel(
 
     float3 orig = f4_xyz(params.obs_origin_a);
     float3 dir  = normalize3(f4_xyz(params.obs_fwd_sens));
+    float ray_weight = 1.0f;
     if (params.obs_is_fibre > 0.5f) {
         float rad = params.obs_origin_a.w;
         float cos_max = params.obs_right_b.w;
@@ -1043,6 +1154,7 @@ __global__ void render_observer0d_stokes_kernel(
             + f4_xyz(params.obs_up_c) * (st * sinf(pc))
             + f4_xyz(params.obs_fwd_sens) * ct
         );
+        ray_weight = ct;
     }
 
     float *row = out_stokes + size_t(tid) * size_t(4u * params.bins);
@@ -1055,6 +1167,9 @@ __global__ void render_observer0d_stokes_kernel(
         lines_meta, line_rad_sig, line_vel, tri_bfield, tri_cont, tri_flags,
         row
     );
+    if (ray_weight != 1.0f) {
+        for (uint32_t i = 0u; i < 4u * params.bins; ++i) row[i] *= ray_weight;
+    }
 }
 
 __global__ void render_pinhole_stokes_kernel(

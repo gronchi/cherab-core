@@ -17,6 +17,7 @@ Polarimetric synthetic-diagnostic tools:
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -122,6 +123,7 @@ def compute_mueller_transfer_operator(
     """
     from raysect.optical.stokes import (
         conductor_fresnel_mueller_array,
+        dielectric_fresnel_mueller_array,
         s_axis,
     )
     from raysect.optical.stokes_trace import (
@@ -258,6 +260,39 @@ def compute_mueller_transfer_operator(
                     M_path = np.einsum("bij,bjk->bik", M_path, M_dep)
                     cur_e1 = default_ref_axis(-d_next)
                     cur_ray = cur_ray.spawn_daughter(refl_origin, d_next)
+                    depth += 1
+                elif mat_name == "Dielectric":
+                    cos_i = max(0.0, min(1.0, n_face.dot(k_fwd)))
+                    n_int = mat.index.sample(min_wl, max_wl, bins)
+                    n_ext = mat.external_index.sample(min_wl, max_wl, bins)
+                    if exiting_geom:
+                        eta_i, eta_t = n_int, n_ext
+                    else:
+                        eta_i, eta_t = n_ext, n_int
+
+                    M_refl, M_trans, r_unpol = dielectric_fresnel_mueller_array(cos_i, eta_i, eta_t)
+                    p_refl = float(np.clip(r_unpol[bins // 2], 0.0, 1.0))
+                    if random.random() < p_refl:
+                        d_next = (n_face * (2.0 * cos_i) - k_fwd).normalise()
+                        s_vec = s_axis(-d_next, n_face)
+                        R_out = axes_rotation_mueller(k_fwd, s_vec, cur_e1)
+                        M_step = np.einsum("ij,bjk->bik", R_out, M_refl) / max(p_refl, 1e-12)
+                        M_path = np.einsum("bij,bjk->bik", M_path, M_step)
+                        cur_e1 = s_vec
+                        cur_ray = cur_ray.spawn_daughter(refl_origin, d_next)
+                    else:
+                        eta = float(eta_i[bins // 2] / eta_t[bins // 2])
+                        sin_t2 = eta * eta * max(0.0, 1.0 - cos_i * cos_i)
+                        if sin_t2 >= 1.0:
+                            break
+                        cos_t = math.sqrt(1.0 - sin_t2)
+                        d_next = ((-k_fwd) * eta + n_face * (eta * cos_i - cos_t)).normalise()
+                        s_vec = s_axis(-d_next, n_face)
+                        R_out = axes_rotation_mueller(k_fwd, s_vec, cur_e1)
+                        M_step = np.einsum("ij,bjk->bik", R_out, M_trans) / max(1.0 - p_refl, 1e-12)
+                        M_path = np.einsum("bij,bjk->bik", M_path, M_step)
+                        cur_e1 = s_vec
+                        cur_ray = cur_ray.spawn_daughter(trans_origin, d_next)
                     depth += 1
                 else:
                     break

@@ -190,7 +190,8 @@ cdef class ZeemanTriplet(ZeemanLineShapeModel):
 
         ion_velocity = self.target_species.distribution.bulk_velocity(point.x, point.y, point.z)
         k_hat = direction.normalise()
-        shifted_wavelength = doppler_shift(self.wavelength, k_hat, ion_velocity)
+        # doppler_shift() expects backward observation direction (-k_hat)
+        shifted_wavelength = doppler_shift(self.wavelength, new_vector3d(-k_hat.x, -k_hat.y, -k_hat.z), ion_velocity)
         sigma = thermal_broadening(self.wavelength, ts, self.line.element.atomic_weight)
 
         b_field = self.plasma.get_b_field().evaluate(point.x, point.y, point.z)

@@ -17,7 +17,7 @@
 # under the Licence.
 
 from libc.math cimport ceil
-from raysect.optical cimport World, Primitive, Ray, Spectrum, SpectralFunction, Point3D, Vector3D, AffineMatrix3D, new_point3d
+from raysect.optical cimport World, Primitive, Ray, Spectrum, SpectralFunction, Point3D, Vector3D, AffineMatrix3D, new_point3d, new_vector3d
 from raysect.optical.material.emitter cimport InhomogeneousVolumeEmitter
 from raysect.optical.material.emitter.inhomogeneous cimport VolumeIntegrator
 from cherab.core.beam.model cimport BeamModel
@@ -87,7 +87,7 @@ cdef class BeamMaterial(InhomogeneousVolumeEmitter):
         cdef double length, step, ds, t
         cdef int intervals, k
         cdef Point3D p_w
-        cdef Vector3D seg_dir, k_fwd_w, k_fwd_p, ref_p
+        cdef Vector3D seg_dir, k_fwd_w, k_fwd_p, d_obs_p, ref_p
         cdef AffineMatrix3D w2b, b2p, w2p
         cdef object s_prev, s_cur, spec_tmp
 
@@ -107,6 +107,7 @@ cdef class BeamMaterial(InhomogeneousVolumeEmitter):
         w2p = self._plasma.to_local()
         k_fwd_w = (-ray.direction).normalise()
         k_fwd_p = k_fwd_w.transform(w2p).normalise()
+        d_obs_p = new_vector3d(-k_fwd_p.x, -k_fwd_p.y, -k_fwd_p.z)
         ref_p = ref_axis.transform(w2p).normalise()
 
         def _eval_point(Point3D pt_world):
@@ -120,7 +121,7 @@ cdef class BeamMaterial(InhomogeneousVolumeEmitter):
                     out = model.emission_stokes(bp, pp, bdir, k_fwd_p, out, ref_p)
                 else:
                     spec_tmp = ray.new_spectrum()
-                    spec_tmp = model.emission(bp, pp, bdir, k_fwd_p, spec_tmp)
+                    spec_tmp = model.emission(bp, pp, bdir, d_obs_p, spec_tmp)
                     out.samples[0, :] += spec_tmp.samples
             return out
 

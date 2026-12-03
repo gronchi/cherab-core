@@ -919,7 +919,7 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
         cdef double length, step, ds, t
         cdef int intervals, k
         cdef Point3D p0, p1, p_w, p_loc
-        cdef Vector3D k_fwd_w, k_fwd_loc, ref_loc, seg_dir
+        cdef Vector3D k_fwd_w, k_fwd_loc, d_obs_loc, ref_loc, seg_dir
         cdef AffineMatrix3D w2p
         cdef object s_prev, s_cur, spec_tmp
 
@@ -941,6 +941,7 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
         k_fwd_w = (-ray.direction).normalise()
         w2p = self._plasma.to_local()
         k_fwd_loc = k_fwd_w.transform(w2p).normalise()
+        d_obs_loc = new_vector3d(-k_fwd_loc.x, -k_fwd_loc.y, -k_fwd_loc.z)
         ref_loc = ref_axis.transform(w2p).normalise()
 
         def _eval_point(Point3D pt_world):
@@ -952,7 +953,7 @@ cdef class PlasmaMaterial(InhomogeneousVolumeEmitter):
                     out = model.emission_stokes(pt_l, k_fwd_loc, out, ref_loc)
                 else:
                     spec_tmp = ray.new_spectrum()
-                    spec_tmp = model.emission(pt_l, k_fwd_loc, spec_tmp)
+                    spec_tmp = model.emission(pt_l, d_obs_loc, spec_tmp)
                     out.samples[0, :] += spec_tmp.samples
             return out
 

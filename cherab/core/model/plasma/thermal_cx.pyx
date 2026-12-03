@@ -153,7 +153,7 @@ cdef class ThermalCXLine(PlasmaModel):
             return self._lineshape.add_stokes_line(radiance, point, direction, stokes, ref_axis)
         spec = stokes.to_spectrum()
         spec.clear()
-        spec = self._lineshape.add_line(radiance, point, direction, spec)
+        spec = self._lineshape.add_line(radiance, point, -direction, spec)
         stokes.samples[0, :] += spec.samples
         return stokes
 

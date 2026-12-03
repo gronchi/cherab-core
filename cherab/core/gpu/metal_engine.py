@@ -1585,7 +1585,7 @@ class MetalEngine(RenderEngine):
         n_samp = int(samples if samples is not None else observer.pixel_samples)
         lim_depth = int(max_depth if max_depth is not None else observer.ray_max_depth)
 
-        template = Ray(Point3D(0, 0, 0), Vector3D(0, 0, 1), min_wl, max_wl, bins, max_depth=lim_depth)
+        template = Ray(Point3D(0, 0, 0), Vector3D(0, 0, 1), min_wl, max_wl, bins, max_depth=lim_depth, extinction_min_depth=min(3, lim_depth))
         try:
             handle, _spec_data = self._prepare_scene_and_spectral(world, template, allow_optical=True)
         except Exception as exc:

@@ -182,7 +182,8 @@ cdef class BeamEmissionMultiplet(BeamLineShapeModel):
 
         k_hat = observation_direction.normalise()
         natural_wavelength = self.wavelength
-        central_wavelength = doppler_shift(natural_wavelength, k_hat, beam_velocity)
+        # doppler_shift() expects backward observation direction (-k_hat)
+        central_wavelength = doppler_shift(natural_wavelength, new_vector3d(-k_hat.x, -k_hat.y, -k_hat.z), beam_velocity)
         beam_ion_mass = self.beam.get_element().atomic_weight
         beam_temperature = self.beam.get_temperature()
         sigma = thermal_broadening(self.wavelength, beam_temperature, beam_ion_mass)
