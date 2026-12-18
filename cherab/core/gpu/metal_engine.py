@@ -58,6 +58,7 @@ from cherab.core.gpu.scene_compiler import (
     CompiledSpectralData,
     GPUSceneCompiler,
     UnsupportedGPUSceneError,
+    surface_materials_state_key,
     world_topology_key,
 )
 
@@ -164,37 +165,6 @@ def _radfunc_state_key(rf: Dict) -> Tuple:
     return (id(f2d), vals.shape, digest)
 
 
-def _sf_probe_key(sf) -> Tuple:
-    if sf is None:
-        return (None,)
-    if hasattr(sf, "sample"):
-        return (id(sf), sf.sample(400.0, 700.0, 3).tobytes())
-    return (id(sf), repr(sf))
-
-
-def _surface_materials_state_key(materials) -> Tuple:
-    """Fast fingerprint of mutable surface Material properties (scale, albedo, n/k, transmission)."""
-    items = []
-    for mat in materials:
-        cls_name = type(mat).__name__
-        if cls_name == "UniformSurfaceEmitter":
-            items.append((id(mat), float(mat.scale), _sf_probe_key(mat.emission_spectrum)))
-        elif cls_name == "RoughConductor":
-            items.append((id(mat), float(mat.roughness), _sf_probe_key(mat.index), _sf_probe_key(mat.extinction)))
-        elif cls_name == "Conductor":
-            items.append((id(mat), _sf_probe_key(mat.index), _sf_probe_key(mat.extinction)))
-        elif cls_name == "Dielectric":
-            items.append(
-                (id(mat), _sf_probe_key(mat.index), _sf_probe_key(mat.transmission), _sf_probe_key(mat.external_index))
-            )
-        elif cls_name == "Lambert":
-            refl = getattr(mat, "reflectivity", getattr(mat, "albedo", None))
-            items.append((id(mat), _sf_probe_key(refl)))
-        else:
-            items.append((id(mat),))
-    return tuple(items)
-
-
 class MetalEngine(RenderEngine):
     """
     Apple Metal GPU ray-tracing RenderEngine for Raysect/CHERAB observers.
@@ -279,22 +249,18 @@ class MetalEngine(RenderEngine):
 
         # Level 1 cache: world topology -> (metal_handle, CompiledGPUScene)
         self._geom_cache: Dict[Tuple, Tuple[object, CompiledGPUScene]] = {}
-        # Level 2 cache: (topology_key, wl_key, filter_keys) -> CompiledChannelData
-        self._channel_cache: Dict[Tuple, CompiledChannelData] = {}
-        # Level 2 spectral cache: (topology_key, wl_key) -> CompiledSpectralData
-        self._spectral_cache: Dict[Tuple, CompiledSpectralData] = {}
-        # Level 2 optical slice cache: (topology_key, w0, w1) -> CompiledOpticalSlice
-        self._optical_slice_cache: Dict[Tuple, CompiledOpticalSlice] = {}
-        # Level 2 optical full-spectrum cache: (topology_key, w0, w1, n_bins) -> CompiledOpticalSpectrum
-        self._optical_spectrum_cache: Dict[Tuple, CompiledOpticalSpectrum] = {}
+        # Level 2 caches store the material snapshot alongside each compiled table.
+        self._channel_cache: Dict[Tuple, Tuple[Tuple, CompiledChannelData]] = {}
+        self._spectral_cache: Dict[Tuple, Tuple[Tuple, CompiledSpectralData]] = {}
+        self._optical_slice_cache: Dict[Tuple, Tuple[Tuple, CompiledOpticalSlice]] = {}
+        self._optical_spectrum_cache: Dict[Tuple, Tuple[Tuple, CompiledOpticalSpectrum]] = {}
         self._optical_imp_uploaded: set = set()
         # Track which channel/spectral key is currently uploaded in each metal handle
         self._active_channel_key: Dict[Tuple, Tuple] = {}
-        # Track last-baked plasma, beam, RadiationFunction & surface material fingerprints
+        # Track last-baked plasma, beam, and RadiationFunction fingerprints
         self._plasma_state_cache: Dict[Tuple, bytes] = {}
         self._beam_state_cache: Dict[Tuple, Tuple] = {}
         self._radfunc_state_cache: Dict[Tuple, Tuple] = {}
-        self._material_state_cache: Dict[Tuple, Tuple] = {}
         # Track last topology key per world id so moved geometry evicts stale GPU handles
         self._world_last_topo: Dict[int, Tuple] = {}
         # Track owning PID to discard inherited GPU handles safely after fork()
@@ -317,7 +283,6 @@ class MetalEngine(RenderEngine):
         self._plasma_state_cache.pop(old_key, None)
         self._beam_state_cache.pop(old_key, None)
         self._radfunc_state_cache.pop(old_key, None)
-        self._material_state_cache.pop(old_key, None)
         self._optical_imp_uploaded.discard(old_key)
         for cache in (
             self._channel_cache,
@@ -347,7 +312,6 @@ class MetalEngine(RenderEngine):
         self._plasma_state_cache.clear()
         self._beam_state_cache.clear()
         self._radfunc_state_cache.clear()
-        self._material_state_cache.clear()
         self._world_last_topo.clear()
         self._tasks_cache_key = None
         self._tasks_cache_arr = None
@@ -388,20 +352,16 @@ class MetalEngine(RenderEngine):
             update_kwargs=update_kwargs,
         )
 
-    def _invalidate_if_materials_changed(self, topo_key: Tuple, compiled_geom: CompiledGPUScene):
-        cur_mat_state = _surface_materials_state_key(compiled_geom.materials)
-        prev = self._material_state_cache.get(topo_key)
-        if prev is not None and prev != cur_mat_state:
-            for cache in (
-                self._channel_cache,
-                self._spectral_cache,
-                self._optical_slice_cache,
-                self._optical_spectrum_cache,
-            ):
-                for k in [k for k in cache if k[0] == topo_key]:
-                    del cache[k]
-            self._active_channel_key.pop(topo_key, None)
-        self._material_state_cache[topo_key] = cur_mat_state
+    def _cached_table(self, cache, key, state):
+        """Check each wavelength/filter entry independently, including inactive slices."""
+        entry = cache.get(key)
+        if entry is not None:
+            previous, table = entry
+            if previous == state:
+                return table
+            # The logical key hasn't changed. Force a fresh upload on this handle.
+            self._active_channel_key.pop(key[0], None)
+        return None
 
     def _prepare_scene_and_channels(
         self,
@@ -426,8 +386,7 @@ class MetalEngine(RenderEngine):
         else:
             handle, compiled_geom = geom_entry
 
-        # 2. Check plasma, RadiationFunction & surface material invalidation -> clear caches
-        self._invalidate_if_materials_changed(topo_key, compiled_geom)
+        # 2. Invalidate channel and spectral tables when volume inputs change.
         pm = compiled_geom.plasma_material
         rf = compiled_geom.radfunc_info
         cur_plasma_state = plasma_state_key(pm) if pm is not None else None
@@ -444,7 +403,8 @@ class MetalEngine(RenderEngine):
             self._active_channel_key.pop(topo_key, None)
 
         # 3. Compile or fetch spectral channel tables (materials + plasma emissivity)
-        chan_data = self._channel_cache.get(chan_key)
+        material_state = surface_materials_state_key(compiled_geom.materials, *wl_key)
+        chan_data = self._cached_table(self._channel_cache, chan_key, material_state)
         if chan_data is None:
             chan_data = self._compiler.compile_channels(
                 compiled_geom,
@@ -455,7 +415,7 @@ class MetalEngine(RenderEngine):
                 allow_channel_avg=self.allow_channel_avg,
                 allow_doppler_band_avg=self.allow_doppler_band_avg,
             )
-            self._channel_cache[chan_key] = chan_data
+            self._channel_cache[chan_key] = (material_state, chan_data)
             if pm is not None:
                 self._plasma_state_cache[topo_key] = cur_plasma_state
             if rf is not None:
@@ -500,7 +460,7 @@ class MetalEngine(RenderEngine):
         topo_key = _world_topology_key(world)
         self._track_world_topology(world, topo_key)
         wl_key = (float(template.min_wavelength), float(template.max_wavelength), int(template.bins))
-        spec_key = (topo_key, wl_key)
+        spec_key = (topo_key, wl_key, allow_optical)
 
         geom_entry = self._geom_cache.get(topo_key)
         need_build_handle = False
@@ -511,7 +471,6 @@ class MetalEngine(RenderEngine):
         else:
             handle, compiled_geom = geom_entry
 
-        self._invalidate_if_materials_changed(topo_key, compiled_geom)
         pm = compiled_geom.plasma_material
         bms = compiled_geom.beam_materials
         rf = compiled_geom.radfunc_info
@@ -530,12 +489,13 @@ class MetalEngine(RenderEngine):
                 del self._spectral_cache[k]
             self._active_channel_key.pop(topo_key, None)
 
-        spec_data = self._spectral_cache.get(spec_key)
+        material_state = surface_materials_state_key(compiled_geom.materials, *wl_key, spectral=True)
+        spec_data = self._cached_table(self._spectral_cache, spec_key, material_state)
         if spec_data is None:
             spec_data = self._compiler.compile_spectral(
                 compiled_geom, wl_key[0], wl_key[1], wl_key[2], allow_optical=allow_optical
             )
-            self._spectral_cache[spec_key] = spec_data
+            self._spectral_cache[spec_key] = (material_state, spec_data)
             if pm is not None:
                 self._plasma_state_cache[topo_key] = cur_plasma_state
             if bms:
@@ -602,12 +562,12 @@ class MetalEngine(RenderEngine):
                 "with Dielectric/RGB pipelines."
             )
 
-        self._invalidate_if_materials_changed(topo_key, compiled_geom)
         slice_key = (topo_key, float(min_wl), float(max_wl))
-        opt_slice = self._optical_slice_cache.get(slice_key)
+        material_state = surface_materials_state_key(compiled_geom.materials, min_wl, max_wl, None)
+        opt_slice = self._cached_table(self._optical_slice_cache, slice_key, material_state)
         if opt_slice is None:
             opt_slice = self._compiler.compile_optical_slice(compiled_geom, float(min_wl), float(max_wl))
-            self._optical_slice_cache[slice_key] = opt_slice
+            self._optical_slice_cache[slice_key] = (material_state, opt_slice)
 
         if need_build_handle:
             if self._shader_src is None:
@@ -675,14 +635,14 @@ class MetalEngine(RenderEngine):
                 "with Dielectric/RGB pipelines."
             )
 
-        self._invalidate_if_materials_changed(topo_key, compiled_geom)
         spec_key = (topo_key, float(min_wl), float(max_wl), int(n_bins))
-        opt_spec = self._optical_spectrum_cache.get(spec_key)
+        material_state = surface_materials_state_key(compiled_geom.materials, min_wl, max_wl, n_bins)
+        opt_spec = self._cached_table(self._optical_spectrum_cache, spec_key, material_state)
         if opt_spec is None:
             opt_spec = self._compiler.compile_optical_spectrum(
                 compiled_geom, float(min_wl), float(max_wl), int(n_bins)
             )
-            self._optical_spectrum_cache[spec_key] = opt_spec
+            self._optical_spectrum_cache[spec_key] = (material_state, opt_spec)
 
         if need_build_handle:
             if self._shader_src is None:

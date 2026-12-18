@@ -10,6 +10,7 @@ future NVIDIA OptiX / Vulkan) ray-tracing backends.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -242,6 +243,83 @@ def _primitive_geometry_key(prim) -> Tuple:
     return (cls_name,)
 
 
+def _geometry_roughness(mat) -> float:
+    """Roughness lives in the native scene handle, outside the spectral tables."""
+    if isinstance(mat, (RoughConductor, ThinFilmConductor)):
+        return float(mat.roughness)
+    if isinstance(mat, PolarisedMixture):
+        return float(mat._roughness_x)
+    if isinstance(mat, AnisotropicRoughConductor):
+        return float(mat.roughness_x)
+    if isinstance(mat, MeasuredMuellerBRDF):
+        return float(mat.lobe_roughness)
+    return 0.0
+
+
+def spectral_material_grid(min_wavelength, max_wavelength):
+    """Padded optical-constant grid shared by the spectral compiler and cache."""
+    knots = 32
+    half_step = (max_wavelength - min_wavelength) / (2 * (knots - 1))
+    return max(1.0, min_wavelength - half_step), max_wavelength + half_step, knots
+
+
+def _array_key(values):
+    if values is None:
+        return None
+    array = np.ascontiguousarray(values)
+    return array.shape, array.dtype.str, hashlib.blake2b(memoryview(array), digest_size=16).digest()
+
+
+def surface_materials_state_key(materials, w0, w1, bins, *, spectral=False):
+    """Snapshot mutable optical inputs on this table's grid. None selects slice averages."""
+    # Spectral tables cast samples before packing. Channel filters still operate
+    # in double precision, so only round the spectral grid here.
+    if spectral:
+        w0, w1, bins = spectral_material_grid(w0, w1)
+
+    def samples(sf):
+        values = sf.sample(w0, w1, bins if bins is not None else 1)
+        return _array_key(np.asarray(values, dtype=np.float32) if spectral else values)
+
+    def spectrum(sf):
+        if sf is None:
+            return None
+        if bins is None:
+            return float(sf.average(w0, w1))
+        return samples(sf)
+
+    def state(mat):
+        # Material identity and geometry-baked parameters are in world_topology_key.
+        if isinstance(mat, (RoughConductor, Conductor)):
+            return spectrum(mat.index), spectrum(mat.extinction)
+        if isinstance(mat, Lambert):
+            return samples(mat.reflectivity)
+        if isinstance(mat, Dielectric):
+            if spectral:
+                return spectrum(mat.index), spectrum(mat.external_index)
+            return (spectrum(mat.index), spectrum(mat.external_index),
+                    spectrum(mat.transmission), mat.transmission_only)
+        if isinstance(mat, UniformSurfaceEmitter):
+            return float(mat.scale), spectrum(mat.emission_spectrum)
+        if isinstance(mat, PolarisedMixture):
+            return (spectrum(mat.index), spectrum(mat.extinction), mat.specular_fraction,
+                    mat.diffuse_albedo, mat.depolarisation)
+        if isinstance(mat, ThinFilmConductor):
+            return (spectrum(mat.index), spectrum(mat.extinction), spectrum(mat.film_index),
+                    spectrum(mat.film_extinction), mat.thickness_nm)
+        if isinstance(mat, AnisotropicRoughConductor):
+            tangent = mat.tangent
+            axis = None if tangent is None else (tangent.x, tangent.y, tangent.z)
+            return (spectrum(mat.index), spectrum(mat.extinction), mat.roughness_y,
+                    mat.depolarisation, axis)
+        if isinstance(mat, MeasuredMuellerBRDF):
+            return (mat.lobe_weight, _array_key(mat.wavelengths), _array_key(mat.theta_i),
+                    _array_key(mat.theta_o), _array_key(mat.delta_phi), _array_key(mat.mueller_table))
+        return None
+
+    return tuple(state(mat) for mat in materials)
+
+
 def world_topology_key(world) -> Tuple:
     """
     Build a fast cache key capturing scene topology, primitive world transforms,
@@ -268,7 +346,7 @@ def world_topology_key(world) -> Tuple:
                 ("radfunc", id(prim), id(mat), id(mat.material), id(mat.material.radiation_function), tf_key, geom_key, vt_tf_key)
             )
         else:
-            rough = float(mat.roughness) if mat_name == "RoughConductor" else None
+            rough = _geometry_roughness(mat)
             imp = float(getattr(mat, "importance", 0.0))
             topo_items.append(("surf", id(prim), id(mat), tf_key, geom_key, rough, imp))
     return tuple(topo_items)
@@ -578,7 +656,6 @@ class GPUSceneCompiler:
         mat_id_map: Dict[int, int] = {}
         materials: List[Any] = []
         mat_types_list: List[int] = []
-        mat_rough_list: List[float] = []
 
         inst_tf_list: List[np.ndarray] = []
         inst_nmat_list: List[np.ndarray] = []
@@ -679,39 +756,29 @@ class GPUSceneCompiler:
             if mat_key not in mat_id_map:
                 if isinstance(mat, AbsorbingSurface):
                     mat_types_list.append(MAT_ABSORBING)
-                    mat_rough_list.append(0.0)
                 elif isinstance(mat, RoughConductor):
                     mat_types_list.append(MAT_ROUGH_CONDUCTOR)
-                    mat_rough_list.append(float(mat.roughness))
                 elif isinstance(mat, Conductor):
                     mat_types_list.append(MAT_CONDUCTOR)
-                    mat_rough_list.append(0.0)
                 elif isinstance(mat, Lambert):
                     mat_types_list.append(MAT_LAMBERT)
-                    mat_rough_list.append(0.0)
                 elif isinstance(mat, Dielectric):
                     mat_types_list.append(MAT_DIELECTRIC)
-                    mat_rough_list.append(0.0)
                     has_optical_materials = True
                 elif isinstance(mat, UniformSurfaceEmitter):
                     mat_types_list.append(MAT_UNIFORM_EMITTER)
-                    mat_rough_list.append(0.0)
                     has_optical_materials = True
                 elif isinstance(mat, PolarisedMixture):
                     mat_types_list.append(MAT_POLARISED_MIXTURE)
-                    mat_rough_list.append(float(mat._roughness_x))
                     has_optical_materials = True
                 elif isinstance(mat, ThinFilmConductor):
                     mat_types_list.append(MAT_THIN_FILM_CONDUCTOR)
-                    mat_rough_list.append(float(mat.roughness))
                     has_optical_materials = True
                 elif isinstance(mat, AnisotropicRoughConductor):
                     mat_types_list.append(MAT_ANISOTROPIC_ROUGH_CONDUCTOR)
-                    mat_rough_list.append(float(mat.roughness_x))
                     has_optical_materials = True
                 elif isinstance(mat, MeasuredMuellerBRDF):
                     mat_types_list.append(MAT_MEASURED_MUELLER_BRDF)
-                    mat_rough_list.append(float(mat.lobe_roughness))
                     has_optical_materials = True
                 else:
                     raise UnsupportedGPUSceneError(
@@ -763,7 +830,6 @@ class GPUSceneCompiler:
             meshes.append((dummy_v, dummy_t, None, None))
             materials.append(AbsorbingSurface())
             mat_types_list.append(MAT_ABSORBING)
-            mat_rough_list.append(0.0)
             inst_tf_list.append(np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]], dtype=np.float32))
             inst_nmat_list.append(np.eye(3, dtype=np.float32))
             inst_meta_list.append((0, 0, 0, 0))
@@ -772,7 +838,7 @@ class GPUSceneCompiler:
         inst_normal_matrices = np.ascontiguousarray(np.stack(inst_nmat_list, axis=0), dtype=np.float32)
         inst_meta = np.ascontiguousarray(np.array(inst_meta_list, dtype=np.uint32))
         mat_types = np.ascontiguousarray(np.array(mat_types_list, dtype=np.uint32))
-        mat_roughness = np.ascontiguousarray(np.array(mat_rough_list, dtype=np.float32))
+        mat_roughness = np.array([_geometry_roughness(mat) for mat in materials], dtype=np.float32)
 
         plasma_dict: Optional[Dict[str, Any]] = None
         plasma_mat: Optional[PlasmaMaterial] = None
@@ -1076,10 +1142,7 @@ class GPUSceneCompiler:
         if bins <= 0:
             raise UnsupportedGPUSceneError(f"Invalid spectral bins: {bins}.")
 
-        n_knots = 32
-        dk = (float(max_wavelength) - float(min_wavelength)) / float(n_knots - 1)
-        pad_min = max(1.0, float(min_wavelength) - 0.5 * dk)
-        pad_max = float(max_wavelength) + 0.5 * dk
+        pad_min, pad_max, n_knots = spectral_material_grid(min_wavelength, max_wavelength)
 
         mat_nk_offsets = np.zeros(len(scene.materials), dtype=np.uint32)
         nk_chunks: List[np.ndarray] = []
