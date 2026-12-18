@@ -3,7 +3,6 @@
 *~
 .\#*
 \#*\#
-.DS_Store
 *.so
 *.pyc
 *.pyo
@@ -29,3 +28,13 @@ cherab.egg-info/
 
 # Ignore lock files until we start using them
 pixi.lock
+
+# macOS Finder and filesystem metadata
+.DS_Store
+._*
+.AppleDouble/
+.LSOverride
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
